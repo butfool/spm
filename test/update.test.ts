@@ -15,10 +15,16 @@ function git(cwd: string, ...args: string[]): string {
 /**
  * Builds a bare repository holding one commit, so a source cache can be
  * pointed at it without touching the network.
+ *
+ * HEAD is pinned to `main` explicitly: `git init` names the default branch after
+ * `init.defaultBranch`, and a remote whose HEAD names a branch that was never
+ * pushed leaves a clone with nothing checked out. The fixture publishes to
+ * `refs/heads/main`, so the two have to agree on every machine.
  */
 function makeRemote(name: string): { remote: string; work: string } {
   const remote = tmpdir(`spm-${name}-remote`);
   git(remote, "init", "--bare", "--quiet");
+  git(remote, "symbolic-ref", "HEAD", "refs/heads/main");
   const work = tmpdir(`spm-${name}-work`);
   git(work, "init", "--quiet");
   return { remote, work };
