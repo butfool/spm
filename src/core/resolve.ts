@@ -29,13 +29,14 @@ import {
   type DiscoverOptions,
   type SkippedSkill,
 } from "./discover.js";
-import { manifestPath, type ExternalSkills, type Manifest } from "./manifest.js";
+import { manifestPath, type ExternalSkills, type ManifestView } from "./manifest.js";
 import {
+  aliasTable,
   declarationPath,
-  globalAliases,
   lookupLocalRepository,
   repositoryLayers,
   repositoryPathText,
+  type AliasTable,
   type RepositoryLayers,
 } from "./registry.js";
 import { readRepoManifest } from "./repo-manifest.js";
@@ -109,12 +110,15 @@ export interface SourceSelection {
 }
 
 export interface ResolveContext {
-  /** The manifest being edited, so its declarations resolve first. */
-  manifest: Manifest | null;
-  /** Directory holding that manifest, for its relative repository paths. */
-  manifestDir: string;
-  /** Whether that manifest is the global one. */
+  /**
+   * The scope's manifest as merged from every one of its files, so a
+   * declaration made in the machine-local overlay resolves like any other.
+   */
+  view: ManifestView;
+  /** Whether that view is the global scope. */
   global: boolean;
+  /** Directory a relative `path:` value resolves against. Defaults to the view's directory. */
+  pathBase?: string | undefined;
   /** Register repositories on demand (install paths) or require them to exist. */
   register: boolean;
   /** Refuse a github cache entry that is not a git checkout. */
@@ -247,7 +251,7 @@ export async function resolveSpec(
   spec: string,
   ctx: ResolveContext,
 ): Promise<SourceSelection> {
-  const layers = repositoryLayers(ctx.manifest, ctx.manifestDir, ctx.global);
+  const layers = repositoryLayers(ctx.view, ctx.global);
   const target = parseSpecTarget(spec, (name) => isKnownLocal(name, layers));
   refuseExternalTarget(target, ctx);
 
@@ -275,7 +279,7 @@ export function isKnownLocal(name: string, layers: RepositoryLayers): boolean {
  * the layer that knows the skill names behind them.
  */
 function refuseExternalTarget(target: SpecTarget, ctx: ResolveContext): void {
-  const external = ctx.manifest?.external ?? [];
+  const external = ctx.view.manifest.external;
   if (external.length === 0) return;
 
   let name: string | null = null;
@@ -290,10 +294,9 @@ function refuseExternalTarget(target: SpecTarget, ctx: ResolveContext): void {
 
   throw new SpmError(
     `skill "${name}" is declared external, so spm will not install it`,
-    `Remove it from the external list in ${manifestPath(ctx.manifestDir)} to let spm manage it.`,
+    `Remove it from the external list in ${ctx.view.fileForExternal(name)} to let spm manage it.`,
   );
 }
-
 async function resolvePathSpec(
   spec: string,
   ctx: ResolveContext,
@@ -347,7 +350,7 @@ async function resolvePathSpec(
   if (declared && canonical(declarationPath(declared)) !== canonical(abs)) {
     throw new SpmError(
       `local repository "${name}" already points at ${declared.path}`,
-      `Re-run with \`--name <other-name>\`, or remove the existing declaration for "${name}".`,
+      `It is declared in ${declared.file}. Re-run with \`--name <other-name>\`, or change that declaration.`,
     );
   }
 
@@ -471,7 +474,7 @@ async function resolveCoordinate(
 ): Promise<SourceSelection> {
   if (coordinate.type === PATH_TYPE) {
     return pathSelection(
-      expandPath(coordinate.dir, ctx.manifestDir),
+      expandPath(coordinate.dir, ctx.pathBase ?? ctx.view.dir),
       coordinate.dir,
       ctx.register,
     );
@@ -502,21 +505,23 @@ async function resolveCoordinate(
 /**
  * Resolves a machine-level name to whatever it names.
  *
- * The name table comes from the global manifest, and the target is resolved
- * against the table's own base directory rather than the manifest being
- * edited: a relative `path:` in the alias means the same thing everywhere.
- * The selection keeps the alias as its identity, so `skills.yaml` records
- * `alias:<name>` and every message names it that way, however the target looks.
+ * The name table is the one the scope sees: the global aliases, with the
+ * project's own overlay winning over them. The target is resolved against the
+ * table entry's own base directory rather than the manifest being edited: a
+ * relative `path:` in an alias means the same thing everywhere. The selection
+ * keeps the alias as its identity, so `skills.yaml` records `alias:<name>` and
+ * every message names it that way, however the target looks.
  */
 async function resolveAliasCoordinate(
   coordinate: AliasCoordinate,
   ctx: ResolveContext,
   layers: RepositoryLayers,
 ): Promise<SourceSelection> {
-  const alias = globalAliases().get(coordinate.name);
-  if (alias === undefined) throw unknownAliasError(coordinate.name);
+  const aliases = aliasTable(ctx.view, ctx.global);
+  const alias = aliases.get(coordinate.name);
+  if (alias === undefined) throw unknownAliasError(coordinate.name, aliases);
 
-  const expanded = expandAlias(coordinate.name);
+  const expanded = expandAlias(coordinate.name, aliases);
   if (expanded === null) {
     throw new SpmError(
       `alias "${coordinate.name}" is not usable`,
@@ -526,7 +531,7 @@ async function resolveAliasCoordinate(
 
   const found = await resolveCoordinate(
     expanded.coordinate,
-    { ...ctx, manifestDir: expanded.baseDir },
+    { ...ctx, pathBase: expanded.baseDir },
     layers,
   );
 
@@ -542,14 +547,15 @@ async function resolveAliasCoordinate(
 /**
  * The coordinate an alias names.
  *
- * Null when this machine defines no such alias. The target's shape is checked
- * when the manifest is read, so a second look here only guards against the
- * global manifest changing underneath the run.
+ * Null when the scope defines no such alias. The target's shape is checked when
+ * the manifest is read, so a second look here only guards against the defining
+ * file changing underneath the run.
  */
 export function expandAlias(
   name: string,
+  aliases: AliasTable,
 ): { coordinate: Coordinate; baseDir: string } | null {
-  const alias = globalAliases().get(name);
+  const alias = aliases.get(name);
   if (alias === undefined) return null;
 
   const parsed = readCoordinate(alias.target);
@@ -558,13 +564,15 @@ export function expandAlias(
 }
 
 /** The error an unknown alias reports, so every command phrases it the same. */
-export function unknownAliasError(name: string): SpmError {
+export function unknownAliasError(name: string, aliases: AliasTable): SpmError {
+  const consulted = [...new Set(aliases.files)];
   return new SpmError(
     `unknown alias "${name}"`,
-    `Define it with \`spm alias add ${name} <spec>\`, or check the aliases in ${manifestPath(spmHome())}.`,
+    consulted.length === 0
+      ? `Define it with \`spm alias add ${name} <spec>\`.`
+      : `Define it with \`spm alias add ${name} <spec>\`, or check the aliases in ${consulted.join(" and ")}.`,
   );
 }
-
 
 async function resolveLocalCoordinate(
   coordinate: RepositoryCoordinate,
@@ -586,7 +594,7 @@ async function resolveLocalCoordinate(
     if (!ctx.register) {
       throw new SpmError(
         `local repository "${name}" is declared but not registered on this machine`,
-        `Run \`spm i\` to register it, or \`spm repository add ${declared.path} --name ${name}\`.`,
+        `It is declared in ${declared.file}. Run \`spm i\` to register it, or \`spm repository add ${declared.path} --name ${name}\`.`,
       );
     }
     registerLocal(declarationPath(declared), name);
@@ -674,21 +682,21 @@ async function ensureGithubIfAsked(
 
 /** Expands manifest coordinates, registering repositories as needed. */
 export async function resolveManifestEntries(
-  manifest: Manifest,
-  ctx: Omit<ResolveContext, "manifest">,
+  view: ManifestView,
+  ctx: Omit<ResolveContext, "view">,
 ): Promise<SourceSelection[]> {
-  const layers = repositoryLayers(manifest, ctx.manifestDir, ctx.global);
+  const layers = repositoryLayers(view, ctx.global);
   const selections: SourceSelection[] = [];
 
-  for (const entry of manifest.skills) {
+  for (const entry of view.manifest.skills) {
     const parsed = tryParseCoordinate(entry);
     if (parsed === null) {
       throw new SpmError(
-        `skills.yaml declares an unusable coordinate "${entry}"`,
+        `${view.fileForSkill(entry)} declares an unusable coordinate "${entry}"`,
         COORDINATE_HINT,
       );
     }
-    selections.push(await resolveCoordinate(parsed, { ...ctx, manifest }, layers));
+    selections.push(await resolveCoordinate(parsed, { ...ctx, view }, layers));
   }
 
   return selections;
@@ -703,6 +711,8 @@ export interface SkillTarget {
   source: string;
   sourceRoot: string;
   label: string;
+  /** The manifest entry that produced it, for "declared in which file" questions. */
+  entry: string;
 }
 
 /**
@@ -798,7 +808,9 @@ export function expandSelections(
           `${selection.label} only provides external skills: ${owned
             .map((skill) => skill.name)
             .join(", ")}`,
-          `Remove one of them from the external list in ${external.manifestFile}, or declare the skills you want individually.`,
+          `Remove one of them from the external list in ${external.fileFor(
+            owned[0]!.name,
+          )}, or declare the skills you want individually.`,
         );
       }
     } else {
@@ -807,7 +819,7 @@ export function expandSelections(
         if (external.names.has(wanted)) {
           throw new SpmError(
             `skill "${wanted}" is declared external, so ${selection.label} cannot install it`,
-            `Remove it from the external list in ${external.manifestFile}, or drop the declaration that names it.`,
+            `Remove it from the external list in ${external.fileFor(wanted)}, or drop the declaration that names it.`,
           );
         }
         const found = available.find((skill) => skill.name === wanted);
@@ -835,15 +847,17 @@ export function expandSelections(
         // `path:` entry naming one of its skills, for instance. Saying so is
         // the difference between "pick one" and "you declared the same thing
         // twice".
+        //
+        // The declarations can sit in either file of a scope, so the hint names
+        // no file: `spm list --json` reports the file each declaration came from.
         const samePlace = canonical(existing.skillDir) === canonical(skill.dir);
         throw new SpmError(
           samePlace
             ? `skill "${skill.name}" is declared twice for the same directory`
             : `skill "${skill.name}" is provided by two repositories`,
           `${existing.label} and ${selection.label}` +
-            (samePlace
-              ? " reach the same directory. Remove one declaration from skills.yaml."
-              : ". Remove one declaration from skills.yaml."),
+            (samePlace ? " reach the same directory. " : ". ") +
+            "Remove one of the two declarations.",
         );
       }
       if (existing) continue;
@@ -854,6 +868,7 @@ export function expandSelections(
         source: sourceLabel(selection.type, selection.id),
         sourceRoot: selection.root,
         label: selection.label,
+        entry: selection.entry,
       };
       byName.set(skill.name, target);
       targets.push(target);

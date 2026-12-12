@@ -22,6 +22,17 @@ import { validSkillName } from "./discover.js";
 export const MANIFEST_FILENAME = "skills.yaml";
 
 /**
+ * The machine-local overlay that sits next to a manifest.
+ *
+ * spm reads this file and never writes it: it exists so that declarations that
+ * only make sense on one machine — an absolute path into a checkout, a skill
+ * kept out of the committed list — can be stated without touching the file
+ * that gets committed and synced. Its sections are the ones `skills.yaml` has,
+ * merged on top of it.
+ */
+export const LOCAL_MANIFEST_FILENAME = "skills.local.yaml";
+
+/**
  * A locally registered repository.
  *
  * Github repositories have no declaration: `owner/name` already identifies
@@ -80,17 +91,41 @@ export function manifestPath(dir: string): string {
   return path.join(dir, MANIFEST_FILENAME);
 }
 
+export function localManifestPath(dir: string): string {
+  return path.join(dir, LOCAL_MANIFEST_FILENAME);
+}
+
+/** Whether the committed manifest exists in `dir`. */
 export function manifestExists(dir: string): boolean {
   return fs.existsSync(manifestPath(dir));
 }
 
-/**
- * Reads a manifest from `dir`. Returns null when the file is absent; throws a
- * SpmError when it exists but is malformed, since silently proceeding on a
- * partial manifest would install the wrong set of skills.
- */
+/** Whether `dir` carries a machine-local overlay. */
+export function localManifestExists(dir: string): boolean {
+  return fs.existsSync(localManifestPath(dir));
+}
+
+/** Whether `dir` carries either manifest file. */
+export function anyManifestExists(dir: string): boolean {
+  return manifestExists(dir) || localManifestExists(dir);
+}
+
+/** Reads the committed manifest of `dir`; null when the file is absent. */
 export function readManifest(dir: string): Manifest | null {
-  const file = manifestPath(dir);
+  return readManifestFile(manifestPath(dir));
+}
+
+/** Reads the machine-local overlay of `dir`; null when the file is absent. */
+export function readLocalManifest(dir: string): Manifest | null {
+  return readManifestFile(localManifestPath(dir));
+}
+
+/**
+ * Reads one manifest file. Returns null when it is absent; throws a SpmError
+ * when it exists but is malformed, since silently proceeding on a partial
+ * manifest would install the wrong set of skills.
+ */
+function readManifestFile(file: string): Manifest | null {
   if (!fs.existsSync(file)) return null;
 
   const raw = fs.readFileSync(file, "utf8");
@@ -119,19 +154,22 @@ export function readManifest(dir: string): Manifest | null {
 /** The names a manifest declares as another tool's, as the errors name them. */
 export interface ExternalSkills {
   names: ReadonlySet<string>;
-  /** The manifest that declares the list, for messages. */
-  manifestFile: string;
+  /** The file declaring a name, for messages. */
+  fileFor(name: string): string;
 }
 
 /**
- * The exclusion set of a manifest, together with where it came from.
+ * The exclusion set of a scope, together with where it came from.
  *
  * The file travels with the set because every refusal this set causes has to
- * tell the user which `skills.yaml` to edit, and a bare "skills.yaml" is not
- * enough once both scopes can carry the list.
+ * tell the user which file to edit, and "skills.yaml" alone is ambiguous once
+ * a machine-local overlay can carry the same list.
  */
-export function externalSkills(manifest: Manifest, manifestDir: string): ExternalSkills {
-  return { names: new Set(manifest.external), manifestFile: manifestPath(manifestDir) };
+export function externalSkills(view: ManifestView): ExternalSkills {
+  return {
+    names: new Set(view.manifest.external),
+    fileFor: (name) => view.fileForExternal(name),
+  };
 }
 
 /**
@@ -220,18 +258,156 @@ export function manifestCoordinates(manifest: Manifest): Coordinate[] {
   return manifest.skills.map(parseCoordinate);
 }
 
-/** Reads a manifest, erroring when it is missing. */
-export function requireManifest(dir: string, scopeLabel: string): Manifest {
-  const manifest = readManifest(dir);
-  if (manifest === null) {
-    throw new SpmError(
-      `no ${MANIFEST_FILENAME} in ${dir}`,
-      scopeLabel === "global"
-        ? `Create ${manifestPath(dir)} to declare globally installed skills.`
-        : `Run \`spm init\` to create one.`,
-    );
+/** The default manifest, which every writer and every absent layer starts from. */
+export function emptyManifest(): Manifest {
+  return { installDirs: [], repositories: {}, aliases: {}, external: [], skills: [] };
+}
+
+/**
+ * One manifest file's contribution to a scope's effective manifest.
+ *
+ * A layer that does not exist yet is still a layer, because it is where a write
+ * goes; `present` is what tells the two cases apart.
+ */
+export interface ManifestLayer {
+  file: string;
+  manifest: Manifest;
+  present: boolean;
+}
+
+/**
+ * A scope's effective manifest, plus the file each declaration came from.
+ *
+ * Every message that tells someone which file to edit reads the file through
+ * this object. The rule the merge follows is that a later layer states the same
+ * thing more specifically: it overrides a name it repeats, and adds everything
+ * else.
+ */
+export interface ManifestView {
+  /** Least specific layer first. The first layer is where writes go. */
+  layers: ManifestLayer[];
+  /** The merged manifest every command resolves against. */
+  manifest: Manifest;
+  /** The committed manifest as written, which is what commands edit. */
+  base: Manifest;
+  /** Layer files that exist on disk, least specific first. */
+  files: string[];
+  /** The file spm writes: the committed skills.yaml. */
+  baseFile: string;
+  /** The directory both layers live in. */
+  dir: string;
+  /** The same layers with the committed manifest replaced. */
+  withBase(manifest: Manifest): ManifestView;
+  fileForSkill(entry: string): string;
+  fileForExternal(name: string): string;
+  fileForRepository(name: string): string;
+  fileForAlias(name: string): string;
+}
+
+/**
+ * Reads a directory's manifest pair and merges it into one effective manifest.
+ *
+ * Both files may be absent: the result is then an empty manifest whose
+ * `baseFile` is where `spm add` will create it.
+ */
+export function readManifestView(dir: string): ManifestView {
+  const base = readManifest(dir);
+  const local = readLocalManifest(dir);
+
+  return mergeLayers([
+    { file: manifestPath(dir), manifest: base ?? emptyManifest(), present: base !== null },
+    { file: localManifestPath(dir), manifest: local ?? emptyManifest(), present: local !== null },
+  ]);
+}
+
+/** A view over an empty, absent manifest pair rooted at `dir`. */
+export function emptyManifestView(dir: string): ManifestView {
+  return mergeLayers([
+    { file: manifestPath(dir), manifest: emptyManifest(), present: false },
+  ]);
+}
+
+/**
+ * Merges layers that belong to one scope, later layers stating more specific
+ * versions of what earlier ones say.
+ *
+ * A list section (`installDirs`, `external`, `skills`) is the union of the
+ * layers, in the order they were declared, so a machine-local overlay can only
+ * widen this machine's set. A name-keyed section (`repositories`, `aliases`) is
+ * overridden entry by entry, so an overlay can point one name somewhere else
+ * without restating the rest.
+ */
+export function mergeLayers(layers: ManifestLayer[]): ManifestView {
+  const first = layers[0];
+  if (first === undefined) throw new Error("mergeLayers needs at least one layer");
+
+  const installDirs: string[] = [];
+  const repositories: Record<string, LocalRepositoryDecl> = {};
+  const aliases: Record<string, string> = {};
+  const skills: string[] = [];
+  const external: string[] = [];
+
+  const repositoryFiles = new Map<string, string>();
+  const aliasFiles = new Map<string, string>();
+  const skillFiles = new Map<string, string>();
+  const externalFiles = new Map<string, string>();
+
+  for (const layer of layers) {
+    const manifest = layer.manifest;
+
+    for (const entry of manifest.installDirs) {
+      if (!installDirs.includes(entry)) installDirs.push(entry);
+    }
+
+    for (const [name, decl] of Object.entries(manifest.repositories)) {
+      repositories[name] = decl;
+      repositoryFiles.set(name, layer.file);
+    }
+
+    for (const [name, target] of Object.entries(manifest.aliases)) {
+      aliases[name] = target;
+      aliasFiles.set(name, layer.file);
+    }
+
+    for (const name of manifest.external) {
+      if (external.includes(name)) continue;
+      external.push(name);
+      externalFiles.set(name, layer.file);
+    }
+
+    for (const entry of manifest.skills) {
+      // Redundancy inside one file is `addSkillEntry`'s business, settled when
+      // it writes. Across layers nothing is dropped: an overlay naming a whole
+      // repository does not delete the committed file's individual declarations
+      // from the view, which would misreport which file states what. A skill
+      // reached twice from the same directory installs once.
+      if (skills.includes(entry)) continue;
+      skills.push(entry);
+      skillFiles.set(entry, layer.file);
+    }
   }
-  return manifest;
+
+  const manifest: Manifest = {
+    installDirs,
+    repositories,
+    aliases,
+    external: external.sort((a, b) => a.localeCompare(b)),
+    skills,
+  };
+
+  return {
+    layers,
+    manifest,
+    base: first.manifest,
+    files: layers.filter((layer) => layer.present).map((layer) => layer.file),
+    baseFile: first.file,
+    dir: path.dirname(first.file),
+    withBase: (next) => mergeLayers([{ ...first, manifest: next }, ...layers.slice(1)]),
+    fileForSkill: (entry) => skillFiles.get(entry) ?? first.file,
+    fileForExternal: (name) => externalFiles.get(name) ?? first.file,
+    fileForRepository: (name) => repositoryFiles.get(name) ?? first.file,
+    fileForAlias: (name) => aliasFiles.get(name) ?? first.file,
+  };
 }
 
 /**

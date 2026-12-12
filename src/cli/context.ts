@@ -1,7 +1,13 @@
 import path from "node:path";
 import type { SkippedSkill } from "../core/discover.js";
-import { manifestExists, externalSkills, readManifest, type Manifest } from "../core/manifest.js";
-import { assertNoProjectAliases, emptyManifest } from "../core/registry.js";
+import {
+  MANIFEST_FILENAME,
+  externalSkills,
+  manifestPath,
+  readManifestView,
+  type ManifestView,
+} from "../core/manifest.js";
+import { assertNoProjectAliases } from "../core/registry.js";
 import {
   expandSelections,
   globalScope,
@@ -28,50 +34,45 @@ export function scopeFrom(opts: GlobalOptions, cwd = process.cwd()): Scope {
 }
 
 /**
- * Reads the manifest for a scope. When `required` is false a missing manifest
- * yields an empty one, which is what `spm add` wants — it creates the
- * manifest rather than refusing to run without one.
+ * Reads the manifest pair for a scope and merges it. When `required` is false
+ * a missing pair yields an empty manifest, which is what `spm add` wants — it
+ * creates the committed file rather than refusing to run without one.
  */
 export function loadManifest(
   scope: Scope,
   required: boolean,
-): { manifest: Manifest; existed: boolean } {
-  if (!manifestExists(scope.manifestDir)) {
-    if (required) {
-      throw new SpmError(
-        `no skills.yaml in ${scope.manifestDir}`,
-        scope.kind === "global"
-          ? "Nothing is installed globally yet. Add something with `spm add -g <spec>`."
-          : "Run `spm init` to create one.",
-      );
-    }
-    return { manifest: emptyManifest(), existed: false };
+): { view: ManifestView; existed: boolean } {
+  const view = readManifestView(scope.manifestDir);
+  const existed = view.files.length > 0;
+
+  if (!existed && required) {
+    throw new SpmError(
+      `no ${MANIFEST_FILENAME} in ${scope.manifestDir}`,
+      scope.kind === "global"
+        ? `Nothing is installed globally yet. Add something with \`spm add -g <spec>\`.`
+        : "Run `spm init` to create one.",
+    );
   }
 
-  const manifest = readManifest(scope.manifestDir);
-  if (manifest === null) {
-    throw new SpmError(`no skills.yaml in ${scope.manifestDir}`);
-  }
+  // Checked here rather than in the reader, because only the caller knows which
+  // manifest this is: a project that declares aliases in its committed file
+  // would have them silently ignored, since the alias table is machine-level.
+  assertNoProjectAliases(view.base, scope.kind === "global", manifestPath(scope.manifestDir));
 
-  // Checked here rather than in the reader, because only the caller knows
-  // which manifest this is: a project that declares aliases would have them
-  // silently ignored, since the alias table is read from the global manifest.
-  assertNoProjectAliases(manifest, scope.kind === "global");
-  return { manifest, existed: true };
+  return { view, existed };
 }
 
 /**
- * The resolution context for a scope: the manifest whose declarations come
- * first, and the directory its relative repository paths resolve against.
+ * The resolution context for a scope: the merged manifest its declarations come
+ * from, and whether that scope is the global one.
  */
 export function resolveContext(
-  manifest: Manifest,
+  view: ManifestView,
   scope: Scope,
   opts: { register: boolean; force?: boolean | undefined; name?: string | undefined },
 ): ResolveContext {
   return {
-    manifest,
-    manifestDir: scope.manifestDir,
+    view,
     global: scope.kind === "global",
     register: opts.register,
     force: opts.force ?? false,
@@ -80,12 +81,12 @@ export function resolveContext(
 }
 
 /**
- * Resolves the manifest into concrete skills and links them into every install
- * directory. This is the single reconciliation path shared by `install`, `add`
- * and `update`.
+ * Resolves the merged manifest into concrete skills and links them into every
+ * install directory. This is the single reconciliation path shared by `install`,
+ * `add` and `update`.
  */
 export async function reconcile(
-  manifest: Manifest,
+  view: ManifestView,
   scope: Scope,
   opts: { register: boolean; force: boolean },
 ): Promise<{
@@ -93,16 +94,12 @@ export async function reconcile(
   selections: Awaited<ReturnType<typeof resolveManifestEntries>>;
   skipped: SkippedSkill[];
 }> {
-  const selections = await resolveManifestEntries(manifest, {
-    manifestDir: scope.manifestDir,
+  const selections = await resolveManifestEntries(view, {
     global: scope.kind === "global",
     register: opts.register,
     force: opts.force,
   });
-  const { targets, skipped } = expandSelections(
-    selections,
-    externalSkills(manifest, scope.manifestDir),
-  );
+  const { targets, skipped } = expandSelections(selections, externalSkills(view));
   return { targets, selections, skipped };
 }
 

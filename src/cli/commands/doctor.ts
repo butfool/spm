@@ -2,6 +2,7 @@ import type { Command } from "commander";
 import { SpmError } from "../../errors.js";
 import { diagnose, type Issue } from "../../core/doctor.js";
 import { installSkills } from "../../core/install.js";
+import type { ManifestView } from "../../core/manifest.js";
 import { dim, heading, info, success, warn } from "../../log.js";
 import { renderIssue } from "../render-issue.js";
 import { loadManifest, reconcile, scopeFrom, type GlobalOptions } from "../context.js";
@@ -14,9 +15,9 @@ export function registerDoctorCommand(program: Command): void {
     .action(async (opts: { fix?: boolean }, command: Command) => {
       const merged = { ...opts, ...(command.optsWithGlobals() as GlobalOptions) };
       const scope = scopeFrom(merged);
-      const { manifest } = loadManifest(scope, true);
+      const { view } = loadManifest(scope, true);
 
-      const report = await diagnose(manifest, scope);
+      const report = await diagnose(view, scope);
 
       if (report.issues.length === 0) {
         success(
@@ -45,7 +46,7 @@ export function registerDoctorCommand(program: Command): void {
         return;
       }
 
-      failOnRemainingErrors(await applyFix(manifest, scope), true);
+      failOnRemainingErrors(await applyFix(view, scope), true);
     });
 }
 
@@ -56,14 +57,14 @@ export function registerDoctorCommand(program: Command): void {
  * (not silently overwritten) by the reconcile run.
  */
 async function applyFix(
-  manifest: Parameters<typeof installSkills>[1],
+  view: ManifestView,
   scope: ReturnType<typeof scopeFrom>,
 ): Promise<Issue[]> {
   info("");
   heading("applying fixes");
 
-  const { targets } = await reconcile(manifest, scope, { register: true, force: false });
-  const result = installSkills(targets, manifest, scope, { force: false, prune: true });
+  const { targets } = await reconcile(view, scope, { register: true, force: false });
+  const result = installSkills(targets, view.manifest, scope, { force: false, prune: true });
 
   const changed = result.links.filter(
     (l) => l.action === "created" || l.action === "replaced",
@@ -84,7 +85,7 @@ async function applyFix(
     info(dim("nothing spm can fix automatically"));
   }
 
-  const after = await diagnose(manifest, scope);
+  const after = await diagnose(view, scope);
   if (after.issues.length === 0) {
     success("all clear");
   } else {

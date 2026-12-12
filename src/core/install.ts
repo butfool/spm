@@ -248,6 +248,8 @@ export interface SkillState {
   skillDir: string;
   /** The repository it comes from, as `local:name` or `github:owner/repo`. */
   source: string;
+  /** The manifest entry that produced it, for "declared in which file" questions. */
+  entry: string;
   /** One entry per install dir: whether the link is present and correct. */
   dirs: { dir: string; linkPath: string; state: "ok" | "missing" | "wrong" | "foreign" }[];
 }
@@ -264,6 +266,7 @@ export function inspectTargets(
     name: target.name,
     skillDir: target.skillDir,
     source: target.source,
+    entry: target.entry,
     dirs: installDirs.map((dir) => {
       const linkPath = path.join(dir, target.name);
       if (!exists(linkPath)) return { dir, linkPath, state: "missing" as const };

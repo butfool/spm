@@ -1,8 +1,9 @@
 import type { Command } from "commander";
 import { tryParseCoordinate } from "../../core/coordinate.js";
 import { discoverSkills } from "../../core/discover.js";
+import type { ManifestView } from "../../core/manifest.js";
 import { readRepoManifest } from "../../core/repo-manifest.js";
-import { repositoryLayers } from "../../core/registry.js";
+import { aliasTable, repositoryLayers } from "../../core/registry.js";
 import { expandAlias, isKnownLocal, parseSpecTarget, unknownAliasError } from "../../core/resolve.js";
 import { listSources, refreshGithub } from "../../core/source.js";
 import { SpmError } from "../../errors.js";
@@ -19,11 +20,11 @@ export function registerUpdateCommand(program: Command): void {
     .action(async (specs: string[], opts: GlobalOptions, command: Command) => {
       const merged = { ...opts, ...(command.optsWithGlobals() as GlobalOptions) };
       const scope = scopeFrom(merged);
-      const { manifest } = loadManifest(scope, true);
+      const { view } = loadManifest(scope, true);
 
       const failed: string[] = [];
 
-      for (const repo of await selectGithubRepositories(specs, manifest, scope)) {
+      for (const repo of await selectGithubRepositories(specs, view, scope)) {
         try {
           const result = await refreshGithub(repo);
           if (result === "updated") {
@@ -43,7 +44,7 @@ export function registerUpdateCommand(program: Command): void {
       // Re-linking goes through the same reconciliation `add` uses, with no
       // new specifiers — the manifest is already the source of truth.
       info("");
-      await runAdd([], scope, manifest, merged);
+      await runAdd([], scope, view, merged);
 
       if (failed.length > 0) {
         throw new SpmError(
@@ -63,19 +64,21 @@ export function registerUpdateCommand(program: Command): void {
  */
 async function selectGithubRepositories(
   specs: string[],
-  manifest: Parameters<typeof runAdd>[2],
+  view: ManifestView,
   scope: ReturnType<typeof scopeFrom>,
 ): Promise<string[]> {
-  const layers = repositoryLayers(manifest, scope.manifestDir, scope.kind === "global");
+  const global = scope.kind === "global";
+  const layers = repositoryLayers(view, global);
+  const aliases = aliasTable(view, global);
 
   if (specs.length === 0) {
     const repos = new Set<string>();
-    for (const entry of manifest.skills) {
+    for (const entry of view.manifest.skills) {
       const coordinate = tryParseCoordinate(entry);
       if (coordinate === null) continue;
 
       if (coordinate.type === "alias") {
-        const expanded = expandAlias(coordinate.name);
+        const expanded = expandAlias(coordinate.name, aliases);
         if (expanded?.coordinate.type === "github") {
           repos.add(expanded.coordinate.repository);
         }
@@ -98,8 +101,8 @@ async function selectGithubRepositories(
       } else if (coordinate.type === "alias") {
         // An alias is only worth following when it reaches a github
         // repository; anything else has nothing to fetch.
-        const expanded = expandAlias(coordinate.name);
-        if (expanded === null) throw unknownAliasError(coordinate.name);
+        const expanded = expandAlias(coordinate.name, aliases);
+        if (expanded === null) throw unknownAliasError(coordinate.name, aliases);
         if (expanded.coordinate.type === "github") {
           wanted.add(expanded.coordinate.repository);
         } else {

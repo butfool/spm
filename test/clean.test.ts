@@ -142,6 +142,20 @@ describe("source cache cleaning", () => {
     expect(fs.existsSync(localSourcePath("orphan"))).toBe(true);
   });
 
+  it("does not delete anything when a live overlay is invalid", async () => {
+    const project = tmpdir("spm-clean-invalid-overlay");
+    const repo = tmpdir("spm-clean-invalid-overlay-orphan");
+    writeSkill(repo, "old", "old");
+    registerLocal(repo, "orphan");
+
+    writeManifest(project, manifest());
+    fs.writeFileSync(path.join(project, "skills.local.yaml"), "skills: [broken", "utf8");
+    registerProjectManifest(project);
+
+    await expect(cleanSources(false)).rejects.toThrow(/skills\.local\.yaml is not valid YAML/);
+    expect(fs.existsSync(localSourcePath("orphan"))).toBe(true);
+  });
+
   it("removes dangling project roots and preserves foreign registry entries", async () => {
     const missingManifest = path.join(tmpdir("spm-clean-missing"), "skills.yaml");
     fs.mkdirSync(projectsDir(), { recursive: true });
@@ -180,3 +194,76 @@ function stateOf(
 ): string | undefined {
   return result.entries.find((entry) => entry.kind === kind && entry.id === id)?.state;
 }
+
+describe("cleaning with a machine-local overlay", () => {
+  it("counts an overlay-only project as a root and keeps its sources", async () => {
+    const project = tmpdir("spm-clean-overlay-project");
+    const skill = writeSkill(tmpdir("spm-clean-overlay-skill"), "kept", "kept");
+    const entry = ensurePathSource(skill);
+    fs.mkdirSync(githubSourcePath("owner/orphan"), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(project, "skills.local.yaml"),
+      `skills:\n  - path:${skill}\n`,
+      "utf8",
+    );
+    registerProjectManifest(project);
+
+    const preview = await cleanSources(true);
+
+    expect(preview.roots).toEqual([
+      {
+        scope: "project",
+        path: fs.realpathSync(project),
+        files: [path.join(fs.realpathSync(project), "skills.local.yaml")],
+      },
+    ]);
+    expect(stateOf(preview, "path", path.basename(entry))).toBe("referenced");
+    expect(stateOf(preview, "github", "owner/orphan")).toBe("unused");
+
+    const cleaned = await cleanSources(false);
+    expect(cleaned.removed).toEqual(["github:owner/orphan"]);
+    expect(fs.existsSync(entry)).toBe(true);
+  });
+
+  it("reports an overlay declaration with the file that makes it", async () => {
+    const project = tmpdir("spm-clean-overlay-declared");
+    const repo = tmpdir("spm-clean-overlay-repo");
+    writeSkill(repo, "one", "one");
+    registerLocal(repo, "mine");
+    writeManifest(project, manifest({ skills: ["github:owner/missing:*"] }));
+    fs.writeFileSync(
+      path.join(project, "skills.local.yaml"),
+      "repositories:\n  mine:\n    type: local\n    path: " + JSON.stringify(repo) + "\n",
+      "utf8",
+    );
+    registerProjectManifest(project);
+
+    const preview = await cleanSources(true);
+    const entry = preview.entries.find((item) => item.id === "mine");
+
+    expect(entry?.state).toBe("declared");
+    expect(entry?.declarations).toEqual([
+      path.join(fs.realpathSync(project), "skills.local.yaml"),
+    ]);
+  });
+
+  it("does not suggest removing a declaration only the overlay makes", async () => {
+    const project = tmpdir("spm-clean-overlay-unused");
+    const repo = tmpdir("spm-clean-overlay-unused-repo");
+    writeSkill(repo, "one", "one");
+    registerLocal(repo, "spare");
+    writeManifest(project, manifest());
+    fs.writeFileSync(
+      path.join(project, "skills.local.yaml"),
+      "repositories:\n  spare:\n    type: local\n    path: " + JSON.stringify(repo) + "\n",
+      "utf8",
+    );
+    registerProjectManifest(project);
+
+    const preview = await cleanSources(true);
+
+    expect(preview.entries.find((item) => item.id === "spare")?.state).toBe("declared");
+    expect(preview.unusedRepositories).toEqual([]);
+  });
+});

@@ -16,9 +16,9 @@ export function registerInfoCommand(program: Command): void {
     .action(async (spec: string, opts: { json?: boolean }, command: Command) => {
       const merged = { ...opts, ...(command.optsWithGlobals() as GlobalOptions) };
       const scope = scopeFrom(merged);
-      const { manifest } = loadManifest(scope, false);
+      const { view } = loadManifest(scope, false);
 
-      const selection = await resolveSpec(spec, resolveContext(manifest, scope, { register: false }));
+      const selection = await resolveSpec(spec, resolveContext(view, scope, { register: false }));
       if (selection.skills === "*") {
         throw new SpmError(
           `"${spec}" names a whole repository — narrow it to a single skill`,

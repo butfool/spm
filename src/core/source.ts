@@ -6,7 +6,6 @@ import { SpmError } from "../errors.js";
 import { canonical, ensureSymlink, exists, isDirectory, isSymlink, readLink, symlink } from "../fsutil.js";
 import { validGithubRepository, validRepositoryName } from "./coordinate.js";
 import * as git from "./git.js";
-import { MANIFEST_FILENAME } from "./manifest.js";
 import { declarationPath, globalRepositories } from "./registry.js";
 import { readRepoName } from "./repo-manifest.js";
 
@@ -299,7 +298,7 @@ export function repositoryNameConflict(
     canonical(declarationPath(declared)) !== canonical(abs)
   ) {
     return {
-      message: `local repository "${name}" is already declared in the global ${MANIFEST_FILENAME}`,
+      message: `local repository "${name}" is already declared in ${declared.file}`,
       hint:
         `It points at ${declared.path}. Register this directory under another ` +
         `name, or forget the old one with \`spm repository remove ${name}\`.`,

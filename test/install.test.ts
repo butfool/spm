@@ -11,7 +11,17 @@ import {
   inspectTargets,
   uninstallSkills,
 } from "../src/core/install.js";
-import { externalSkills, readManifest, writeManifest, type ExternalSkills, type Manifest } from "../src/core/manifest.js";
+import {
+  emptyManifest,
+  externalSkills,
+  manifestPath,
+  mergeLayers,
+  readManifest,
+  writeManifest,
+  type ExternalSkills,
+  type Manifest,
+  type ManifestView,
+} from "../src/core/manifest.js";
 import {
   expandSelections,
   projectScope,
@@ -41,9 +51,14 @@ beforeEach(() => {
 
 afterEach(clearHome);
 
+/** The view a manifest written in memory behaves as, with no overlay on disk. */
+function viewOf(manifest: Manifest): ManifestView {
+  return mergeLayers([{ file: manifestPath(project), manifest, present: true }]);
+}
+
 /** The resolution context of a project that declares nothing of its own. */
 function ctx(manifest: Manifest | null = null, register = true): ResolveContext {
-  return { manifest, manifestDir: project, global: false, register };
+  return { view: viewOf(manifest ?? emptyManifest()), global: false, register };
 }
 
 /** Registers the fixture directory and returns a manifest declaring it. */
@@ -60,7 +75,7 @@ function setup(installDirs = [".agents/skills"], skills = ["local:fixture:*"]): 
 
 /** The exclusion set of a manifest, as every resolution path receives it. */
 function externalOf(manifest: Manifest): ExternalSkills {
-  return externalSkills(manifest, project);
+  return externalSkills(viewOf(manifest));
 }
 
 /**
@@ -79,8 +94,7 @@ function writeAliasTable(aliases: Record<string, string>): void {
 
 async function link(manifest: Manifest): Promise<ReturnType<typeof installSkills>> {
   const { targets } = expandSelections(
-    await resolveManifestEntries(manifest, {
-      manifestDir: project,
+    await resolveManifestEntries(viewOf(manifest), {
       global: false,
       register: true,
     }),
@@ -216,8 +230,7 @@ describe("install", () => {
     fs.writeFileSync(path.join(project, ".agents/skills/alpha/junk"), "x");
 
     const { targets } = expandSelections(
-      await resolveManifestEntries(manifest, {
-        manifestDir: project,
+      await resolveManifestEntries(viewOf(manifest), {
         global: false,
         register: true,
       }),
@@ -270,13 +283,17 @@ describe("install", () => {
       skills: ["local:fixture:*"],
     };
 
-    await expect(
-      resolveManifestEntries(manifest, {
-        manifestDir: project,
-        global: false,
-        register: false,
-      }),
-    ).rejects.toThrow(/declared but not registered on this machine/);
+    const run = resolveManifestEntries(viewOf(manifest), {
+      global: false,
+      register: false,
+    });
+
+    await expect(run).rejects.toThrow(/declared but not registered on this machine/);
+
+    // The declaration can live in either file of the scope, so the hint names it.
+    await run.catch((err: SpmError) => {
+      expect(err.hint).toContain(path.join(project, "skills.yaml"));
+    });
   });
 
   it("names the registered repository when a coordinate names an unknown one", async () => {
@@ -290,8 +307,7 @@ describe("inspectTargets", () => {
   it("reports ok, missing, and foreign states per install directory", async () => {
     const manifest = setup([".agents/skills", ".claude/skills"]);
     const { targets } = expandSelections(
-      await resolveManifestEntries(manifest, {
-        manifestDir: project,
+      await resolveManifestEntries(viewOf(manifest), {
         global: false,
         register: true,
       }),
@@ -491,9 +507,12 @@ describe("resolveSpec", () => {
       skills: [],
     };
 
-    await expect(resolveSpec(repo, ctx(manifest))).rejects.toThrow(
-      /local repository "mine" already points at/,
-    );
+    const run = resolveSpec(repo, ctx(manifest));
+
+    await expect(run).rejects.toThrow(/local repository "mine" already points at/);
+    await run.catch((err: SpmError) => {
+      expect(err.hint).toContain(path.join(project, "skills.yaml"));
+    });
   });
 
   it("treats an unregistered two-segment spec as a github repository", async () => {
@@ -507,8 +526,8 @@ describe("resolveSpec", () => {
   it("reports a skill that does not exist, listing what is available", async () => {
     const manifest = setup();
     const run = resolveManifestEntries(
-      { ...manifest, skills: ["local:fixture:ghost"] },
-      { manifestDir: project, global: false, register: true },
+      viewOf({ ...manifest, skills: ["local:fixture:ghost"] }),
+      { global: false, register: true },
     ).then((selections) => expandSelections(selections, externalOf(manifest)));
 
     await expect(run).rejects.toThrow(/skill "ghost" not found in local:fixture:ghost/);
@@ -622,8 +641,7 @@ describe("expandSelections", () => {
     };
 
     await expect(
-      resolveManifestEntries(manifest, {
-        manifestDir: project,
+      resolveManifestEntries(viewOf(manifest), {
         global: false,
         register: true,
       }).then((selections) => expandSelections(selections, externalOf(manifest))),
@@ -642,13 +660,19 @@ describe("expandSelections", () => {
       skills: ["local:fixture:alpha", `path:${path.join(repo, "alpha")}`],
     };
 
-    await expect(
-      resolveManifestEntries(manifest, {
-        manifestDir: project,
-        global: false,
-        register: true,
-      }).then((selections) => expandSelections(selections, externalOf(manifest))),
-    ).rejects.toThrow(/declared twice for the same directory/);
+    const run = resolveManifestEntries(viewOf(manifest), {
+      global: false,
+      register: true,
+    }).then((selections) => expandSelections(selections, externalOf(manifest)));
+
+    await expect(run).rejects.toThrow(/declared twice for the same directory/);
+
+    // The declarations may sit in either file of a scope, so the remedy names no
+    // file and points at `spm list --json` instead.
+    await run.catch((err: SpmError) => {
+      expect(err.hint).toContain("Remove one of the two declarations");
+      expect(err.hint).not.toContain("skills.yaml");
+    });
   });
 
   it("keeps two different directories of the same skill name apart in the message", async () => {
@@ -663,8 +687,7 @@ describe("expandSelections", () => {
     };
 
     await expect(
-      resolveManifestEntries(manifest, {
-        manifestDir: project,
+      resolveManifestEntries(viewOf(manifest), {
         global: false,
         register: true,
       }).then((selections) => expandSelections(selections, externalOf(manifest))),
@@ -676,8 +699,7 @@ describe("expandSelections", () => {
     writeSkillFile(repo, "broken", "---\nname: Broken\ndescription: x\n---\n");
 
     const { targets, skipped } = expandSelections(
-      await resolveManifestEntries(manifest, {
-        manifestDir: project,
+      await resolveManifestEntries(viewOf(manifest), {
         global: false,
         register: true,
       }),
@@ -704,8 +726,7 @@ describe("expandSelections", () => {
       skills: ["local:broken-source:*"],
     };
 
-    const run = resolveManifestEntries(manifest, {
-      manifestDir: project,
+    const run = resolveManifestEntries(viewOf(manifest), {
       global: false,
       register: true,
     }).then((selections) => expandSelections(selections, externalOf(manifest)));

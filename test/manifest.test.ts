@@ -7,7 +7,9 @@ import {
   externalSkills,
   manifestCoordinates,
   manifestPath,
+  mergeLayers,
   readManifest,
+  readManifestView,
   removeSkillEntry,
   removeSkillEntries,
   upsertAlias,
@@ -324,7 +326,7 @@ describe("external skills", () => {
     );
   });
 
-  it("answers with the names and the manifest that declares them", () => {
+  it("answers with the names and the file that declares them", () => {
     const dir = tmpdir("spm-man");
     writeManifest(dir, {
       installDirs: [],
@@ -334,10 +336,10 @@ describe("external skills", () => {
       skills: [],
     });
 
-    const declared = externalSkills(readManifest(dir)!, dir);
+    const declared = externalSkills(readManifestView(dir));
 
     expect([...declared.names]).toEqual(["codex-reviewer"]);
-    expect(declared.manifestFile).toBe(manifestPath(dir));
+    expect(declared.fileFor("codex-reviewer")).toBe(manifestPath(dir));
   });
 });
 
@@ -364,5 +366,114 @@ describe("repository manifest", () => {
       "utf8",
     );
     expect(readRepoManifest(dir)).toEqual({ name: "mine", exclude: [], maxDepth: 0 });
+  });
+});
+
+describe("manifest layers", () => {
+  function layer(file: string, manifest: Manifest, present = true) {
+    return { file, manifest, present };
+  }
+
+  const overlayFile = (dir: string): string => path.join(dir, "skills.local.yaml");
+
+  it("unions the list sections, committed entries first", () => {
+    const dir = tmpdir("spm-man");
+    const merged = mergeLayers([
+      layer(manifestPath(dir), {
+        ...empty(),
+        installDirs: [".agents/skills"],
+        external: ["zeta"],
+        skills: ["local:mine:*"],
+      }),
+      layer(overlayFile(dir), {
+        ...empty(),
+        installDirs: [".claude/skills", ".agents/skills"],
+        external: ["alpha", "zeta"],
+        skills: ["local:other:*", "local:mine:*"],
+      }),
+    ]);
+
+    expect(merged.manifest.installDirs).toEqual([".agents/skills", ".claude/skills"]);
+    expect(merged.manifest.external).toEqual(["alpha", "zeta"]);
+    expect(merged.manifest.skills).toEqual(["local:mine:*", "local:other:*"]);
+  });
+
+  it("lets the overlay state a name differently", () => {
+    const dir = tmpdir("spm-man");
+    const merged = mergeLayers([
+      layer(manifestPath(dir), {
+        ...empty(),
+        repositories: {
+          mine: { type: "local", path: "~/one" },
+          kept: { type: "local", path: "~/kept" },
+        },
+        aliases: { pdf: "local:mine:pdf" },
+      }),
+      layer(overlayFile(dir), {
+        ...empty(),
+        repositories: { mine: { type: "local", path: "~/two" } },
+        aliases: { pdf: "local:kept:pdf" },
+      }),
+    ]);
+
+    expect(merged.manifest.repositories["mine"]!.path).toBe("~/two");
+    expect(merged.manifest.repositories["kept"]!.path).toBe("~/kept");
+    expect(merged.manifest.aliases["pdf"]).toBe("local:kept:pdf");
+    expect(merged.fileForRepository("mine")).toBe(overlayFile(dir));
+    expect(merged.fileForRepository("kept")).toBe(manifestPath(dir));
+    expect(merged.fileForAlias("pdf")).toBe(overlayFile(dir));
+  });
+
+  it("remembers which file declares each coordinate and external name", () => {
+    const dir = tmpdir("spm-man");
+    const merged = mergeLayers([
+      layer(manifestPath(dir), {
+        ...empty(),
+        external: ["auto-skill"],
+        skills: [`path:${dir}/one`],
+      }),
+      layer(overlayFile(dir), {
+        ...empty(),
+        skills: [`path:${dir}/two`],
+      }),
+    ]);
+
+    expect(merged.fileForSkill(`path:${dir}/one`)).toBe(manifestPath(dir));
+    expect(merged.fileForSkill(`path:${dir}/two`)).toBe(overlayFile(dir));
+    expect(merged.fileForExternal("auto-skill")).toBe(manifestPath(dir));
+  });
+
+  it("keeps every declaration across layers instead of subsuming one by the other", () => {
+    const dir = tmpdir("spm-man");
+    const merged = mergeLayers([
+      layer(manifestPath(dir), { ...empty(), skills: ["local:mine:pdf"] }),
+      layer(overlayFile(dir), { ...empty(), skills: ["local:mine:*"] }),
+    ]);
+
+    expect(merged.manifest.skills).toEqual(["local:mine:pdf", "local:mine:*"]);
+  });
+
+  it("reads a pair from disk and reports only the files that exist", () => {
+    const dir = tmpdir("spm-man");
+    fs.writeFileSync(overlayFile(dir), "skills:\n  - path:/tmp/one\n", "utf8");
+
+    const merged = readManifestView(dir);
+
+    expect(merged.files).toEqual([overlayFile(dir)]);
+    expect(merged.baseFile).toBe(manifestPath(dir));
+    expect(merged.base.skills).toEqual([]);
+    expect(merged.manifest.skills).toEqual(["path:/tmp/one"]);
+  });
+
+  it("replaces the committed layer without touching the overlay", () => {
+    const dir = tmpdir("spm-man");
+    fs.writeFileSync(overlayFile(dir), "skills:\n  - path:/tmp/one\n", "utf8");
+    const merged = readManifestView(dir);
+
+    const staged = merged.withBase({ ...empty(), skills: ["path:/tmp/two"] });
+
+    expect(staged.manifest.skills).toEqual(["path:/tmp/two", "path:/tmp/one"]);
+    expect(staged.files).toEqual([overlayFile(dir)]);
+    expect(merged.base.skills).toEqual([]);
   });
 });

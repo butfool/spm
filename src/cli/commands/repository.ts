@@ -2,14 +2,22 @@ import type { Command } from "commander";
 import { expandPath } from "../../config.js";
 import { discoverSkills, skippedFrom, type SkippedSkill } from "../../core/discover.js";
 import { isDirectory } from "../../fsutil.js";
-import { MANIFEST_FILENAME } from "../../core/manifest.js";
+import {
+  LOCAL_MANIFEST_FILENAME,
+  MANIFEST_FILENAME,
+  localManifestPath,
+  manifestPath,
+  readLocalManifest,
+} from "../../core/manifest.js";
 import { readRepoManifest } from "../../core/repo-manifest.js";
 import {
   declareRepository,
   globalRepositories,
+  readGlobalBaseManifest,
   repositoryPathText,
   undeclareRepository,
 } from "../../core/registry.js";
+import { spmHome } from "../../config.js";
 import {
   defaultRepositoryName,
   describeLocal,
@@ -159,8 +167,16 @@ async function repositoryName(
 }
 
 function repositoryRemove(name: string): void {
+  const overlay = readLocalManifest(spmHome());
+  if (overlay?.repositories[name] !== undefined) {
+    throw new SpmError(
+      `local repository "${name}" is declared in ${localManifestPath(spmHome())}`,
+      `spm never edits ${LOCAL_MANIFEST_FILENAME}. Remove the entry there; the overlay takes precedence over the committed manifest.`,
+    );
+  }
+
   const registered = describeLocal(name);
-  const declared = globalRepositories().has(name);
+  const declared = readGlobalBaseManifest()?.repositories[name] !== undefined;
 
   if (!registered && !declared) {
     warn(`local repository "${name}" is not registered`);
@@ -172,11 +188,11 @@ function repositoryRemove(name: string): void {
 
   success(`unregistered ${bold(name)}`);
   if (declared) {
-    info(`  ${dim("removed from the global skills.yaml")}`);
+    info(`  ${dim(`removed from ${manifestPath(spmHome())}`)}`);
   } else {
     info(
       dim(
-        `  the global skills.yaml does not declare it — a project that names it will register it again`,
+        `  the global ${MANIFEST_FILENAME} does not declare it — a project that names it will register it again`,
       ),
     );
   }
@@ -251,7 +267,7 @@ async function repositoryList(opts: { json?: boolean }): Promise<void> {
   if (missing.length > 0) {
     info("");
     for (const decl of missing) {
-      warn(`"${decl.name}" is declared in the global skills.yaml but not registered`);
+      warn(`"${decl.name}" is declared in ${decl.file} but not registered`);
       info(`  ${dim(`spm i -g registers it from ${decl.path}`)}`);
     }
   }

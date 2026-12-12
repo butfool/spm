@@ -1,20 +1,21 @@
-import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { expandPath, globalManifestPath } from "../config.js";
+import { expandPath, spmHome } from "../config.js";
 import { SpmError } from "../errors.js";
-import { canonical, exists } from "../fsutil.js";
+import { canonical } from "../fsutil.js";
 import { parseCoordinate, type Coordinate } from "./coordinate.js";
-import { manifestCoordinates, readManifest, type Manifest } from "./manifest.js";
+import { anyManifestExists, readManifestView, type ManifestView } from "./manifest.js";
 import {
   listProjectRoots,
   removeDanglingProjectRoot,
   type ProjectRoot,
 } from "./project-registry.js";
 import {
+  aliasTable,
   assertNoProjectAliases,
   declarationConflict,
   repositoryLayers,
+  type AliasTable,
 } from "./registry.js";
 import {
   listCachedSources,
@@ -27,9 +28,13 @@ import {
 export type CleanEntryState = "referenced" | "declared" | "unused" | "broken" | "foreign";
 export type CleanAction = "kept" | "would-remove" | "removed";
 
+/** A directory whose manifest pair was analyzed. */
 export interface CleanRoot {
-  path: string;
   scope: "global" | "project";
+  /** The directory holding the pair. */
+  path: string;
+  /** The files that exist there, as read. */
+  files: string[];
 }
 
 export interface CleanEntry {
@@ -45,7 +50,7 @@ export interface CleanEntry {
 
 export interface DanglingRootResult {
   entryPath: string;
-  manifestPath: string;
+  dir: string;
   action: "would-remove" | "removed";
 }
 
@@ -68,8 +73,8 @@ export interface CleanResult {
 }
 
 interface LoadedRoot extends CleanRoot {
-  manifest: Manifest;
-  manifestDir: string;
+  view: ManifestView;
+  aliases: AliasTable;
 }
 
 interface Marks {
@@ -94,7 +99,7 @@ export async function cleanSources(dryRun: boolean): Promise<CleanResult> {
     .filter((root) => root.state === "dangling")
     .map((root) => ({
       entryPath: root.entryPath,
-      manifestPath: root.manifestPath,
+      dir: root.dir,
       action: dryRun ? "would-remove" as const : "removed" as const,
     }));
 
@@ -113,7 +118,7 @@ export async function cleanSources(dryRun: boolean): Promise<CleanResult> {
 
   return {
     dryRun,
-    roots: roots.map(({ path: rootPath, scope }) => ({ path: rootPath, scope })),
+    roots: roots.map(({ path: rootPath, scope, files }) => ({ path: rootPath, scope, files })),
     entries,
     danglingRoots,
     foreignRoots: projectRoots.foreign.map((entry) => entry.entryPath),
@@ -126,48 +131,53 @@ export async function cleanSources(dryRun: boolean): Promise<CleanResult> {
   };
 }
 
+/**
+ * Loads every manifest pair the cache has to answer to: the global pair and
+ * every registered project pair.
+ *
+ * A root is a directory, not a file: both `skills.yaml` and its machine-local
+ * overlay count as statements about what the cache is still needed for, and a
+ * declaration made in an overlay has to be reported with the file that makes it.
+ */
 function loadRoots(projectRoots: ProjectRoot[]): LoadedRoot[] {
-  const candidates: CleanRoot[] = [];
-  const globalFile = globalManifestPath();
-  if (exists(globalFile)) candidates.push({ path: globalFile, scope: "global" });
+  const candidates: { dir: string; scope: "global" | "project" }[] = [];
+  if (anyManifestExists(spmHome())) candidates.push({ dir: spmHome(), scope: "global" });
 
   for (const root of projectRoots) {
-    if (root.state === "live") candidates.push({ path: root.manifestPath, scope: "project" });
+    if (root.state === "live") candidates.push({ dir: root.dir, scope: "project" });
   }
 
   const seen = new Set<string>();
   const loaded: LoadedRoot[] = [];
   for (const candidate of candidates) {
-    const rootPath = path.resolve(candidate.path);
-    const identity = canonical(rootPath);
+    const identity = canonical(candidate.dir);
     if (seen.has(identity)) continue;
     seen.add(identity);
 
-    if (!fs.existsSync(rootPath)) {
-      throw new SpmError(`clean root is unavailable: ${rootPath}`);
+    const view = readManifestView(candidate.dir);
+    if (view.files.length === 0) {
+      throw new SpmError(`clean root disappeared while it was being read: ${candidate.dir}`);
     }
-    if (!fs.statSync(rootPath).isFile()) {
-      throw new SpmError(`clean root is not a file: ${rootPath}`);
-    }
-    const manifestDir = path.dirname(rootPath);
-    const manifest = readManifest(manifestDir);
-    if (manifest === null) {
-      throw new SpmError(`clean root disappeared while it was being read: ${rootPath}`);
-    }
-    assertNoProjectAliases(manifest, candidate.scope === "global");
+    assertNoProjectAliases(view.base, candidate.scope === "global", view.baseFile);
 
     if (candidate.scope === "project") {
-      const layers = repositoryLayers(manifest, manifestDir, false);
-      for (const name of Object.keys(manifest.repositories)) {
-        const conflict = declarationConflict(name, layers);
+      const layerSet = repositoryLayers(view, false);
+      for (const name of Object.keys(view.manifest.repositories)) {
+        const conflict = declarationConflict(name, layerSet);
         if (conflict === null) continue;
         throw new SpmError(
-          `${rootPath} declares local repository "${name}" differently from the global manifest`,
+          `${view.fileForRepository(name)} declares local repository "${name}" differently from ${conflict.global.file}`,
         );
       }
     }
 
-    loaded.push({ ...candidate, path: rootPath, manifest, manifestDir });
+    loaded.push({
+      scope: candidate.scope,
+      path: view.dir,
+      files: view.files,
+      view,
+      aliases: aliasTable(view, candidate.scope === "global"),
+    });
   }
 
   return loaded.sort((a, b) => a.path.localeCompare(b.path));
@@ -178,20 +188,21 @@ function markRoots(roots: LoadedRoot[]): Marks {
   const declarations = new Map<string, Set<string>>();
   const usedRepositories = new Set<string>();
   const usedAliases = new Set<string>();
-  const globalManifest = roots.find((root) => root.scope === "global")?.manifest ?? null;
+  const globalRoot = roots.find((root) => root.scope === "global") ?? null;
 
   for (const root of roots) {
-    for (const name of Object.keys(root.manifest.repositories)) {
-      addMark(declarations, sourceKey("local", name), root.path);
+    for (const name of Object.keys(root.view.manifest.repositories)) {
+      addMark(declarations, sourceKey("local", name), root.view.fileForRepository(name));
     }
 
-    const baseDir = root.scope === "global" ? os.homedir() : root.manifestDir;
-    for (const coordinate of manifestCoordinates(root.manifest)) {
+    const baseDir = root.scope === "global" ? os.homedir() : root.path;
+    for (const entry of root.view.manifest.skills) {
       markCoordinate(
-        coordinate,
+        parseCoordinate(entry),
+        root.view.fileForSkill(entry),
         baseDir,
         root,
-        globalManifest,
+        globalRoot,
         references,
         usedRepositories,
         usedAliases,
@@ -204,31 +215,32 @@ function markRoots(roots: LoadedRoot[]): Marks {
 
 function markCoordinate(
   coordinate: Coordinate,
+  file: string,
   baseDir: string,
   root: LoadedRoot,
-  globalManifest: Manifest | null,
+  globalRoot: LoadedRoot | null,
   references: Map<string, Set<string>>,
   usedRepositories: Set<string>,
   usedAliases: Set<string>,
 ): void {
   if (coordinate.type === "local") {
-    addMark(references, sourceKey("local", coordinate.repository), root.path);
-    const projectOwnsName = root.scope === "project" &&
-      root.manifest.repositories[coordinate.repository] !== undefined;
-    if (!projectOwnsName && globalManifest?.repositories[coordinate.repository] !== undefined) {
+    addMark(references, sourceKey("local", coordinate.repository), file);
+    const scopeOwnsName =
+      root.view.manifest.repositories[coordinate.repository] !== undefined;
+    if (!scopeOwnsName && globalRoot?.view.manifest.repositories[coordinate.repository] !== undefined) {
       usedRepositories.add(coordinate.repository);
     }
     return;
   }
 
   if (coordinate.type === "github") {
-    addMark(references, sourceKey("github", coordinate.repository), root.path);
+    addMark(references, sourceKey("github", coordinate.repository), file);
     return;
   }
 
   if (coordinate.type === "path") {
     const absolute = expandPath(coordinate.dir, baseDir);
-    addMark(references, sourceKey("path", path.basename(pathSourceEntry(absolute))), root.path);
+    addMark(references, sourceKey("path", path.basename(pathSourceEntry(absolute))), file);
     return;
   }
 
@@ -237,18 +249,19 @@ function markCoordinate(
   }
 
   usedAliases.add(coordinate.name);
-  const target = globalManifest?.aliases[coordinate.name];
-  if (target === undefined) {
+  const alias = root.aliases.get(coordinate.name);
+  if (alias === undefined) {
     throw new SpmError(
-      `${root.path} uses unknown alias "${coordinate.name}"`,
+      `${file} uses unknown alias "${coordinate.name}"`,
       `Define it with \`spm alias add ${coordinate.name} <skill>\`.`,
     );
   }
   markCoordinate(
-    parseCoordinate(target),
-    os.homedir(),
+    parseCoordinate(alias.target),
+    file,
+    alias.baseDir,
     root,
-    globalManifest,
+    globalRoot,
     references,
     usedRepositories,
     usedAliases,
@@ -279,22 +292,28 @@ function classifySource(source: CachedSource, marks: Marks, dryRun: boolean): Cl
   };
 }
 
+/**
+ * Declarations that no coordinate uses, restricted to the committed global file.
+ *
+ * The suggestion is a `spm repository remove`, which edits that file only, so a
+ * name an overlay declares is left out: there is no command that would drop it.
+ */
 function unusedGlobalRepositories(
   roots: LoadedRoot[],
   used: Set<string>,
 ): UnusedDeclaration[] {
-  const manifest = roots.find((root) => root.scope === "global")?.manifest;
-  if (manifest === undefined) return [];
-  return Object.keys(manifest.repositories)
+  const base = roots.find((root) => root.scope === "global")?.view.base;
+  if (base === undefined) return [];
+  return Object.keys(base.repositories)
     .filter((name) => !used.has(name))
     .sort()
     .map((name) => ({ name, command: `spm repository remove ${name}` }));
 }
 
 function unusedGlobalAliases(roots: LoadedRoot[], used: Set<string>): UnusedDeclaration[] {
-  const manifest = roots.find((root) => root.scope === "global")?.manifest;
-  if (manifest === undefined) return [];
-  return Object.entries(manifest.aliases)
+  const base = roots.find((root) => root.scope === "global")?.view.base;
+  if (base === undefined) return [];
+  return Object.entries(base.aliases)
     .filter(([name]) => !used.has(name))
     .sort(([left], [right]) => left.localeCompare(right))
     .map(([name, target]) => ({ name, target, command: `spm alias remove ${name}` }));

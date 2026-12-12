@@ -4,6 +4,7 @@ import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildProgram, run } from "../src/cli/index.js";
 import { registerLocal } from "../src/core/source.js";
+import { manifestPath } from "../src/core/manifest.js";
 import { clearHome, entries, tmpdir, useTempHome, writeSkill, writeSkillFile } from "./helpers.js";
 
 let home: string;
@@ -465,12 +466,14 @@ describe("aliases", () => {
     expect(text.stdout).toContain(one);
 
     const json = await spm("alias", "list", "--json");
-    expect(JSON.parse(json.stdout)).toEqual({
-      aliases: [
-        { name: "one", target: `path:${one}` },
-        { name: "two", target: `path:${two}` },
-      ],
-    });
+    const table = JSON.parse(json.stdout) as {
+      aliases: { name: string; target: string; declaredIn: string }[];
+    };
+    expect(table.aliases.map(({ name, target }) => ({ name, target }))).toEqual([
+      { name: "one", target: `path:${one}` },
+      { name: "two", target: `path:${two}` },
+    ]);
+    expect(table.aliases.every((alias) => alias.declaredIn === manifestPath(home))).toBe(true);
   });
 
   it("refuses a name that could not be a coordinate segment", async () => {
@@ -536,7 +539,8 @@ describe("aliases", () => {
     const result = await spm("list");
 
     expect(result.code).toBe(1);
-    expect(result.stderr).toMatch(/belongs in the global skills\.yaml/);
+    expect(result.stderr).toMatch(/declares aliases: mine/);
+    expect(result.stderr).toMatch(/skills\.local\.yaml/);
   });
 });
 
@@ -665,7 +669,7 @@ describe("reporting a skipped SKILL.md", () => {
     const clash = await spm("repository", "add", second, "--name", "mine");
 
     expect(clash.code).toBe(1);
-    expect(clash.stderr).toMatch(/already declared in the global skills.yaml/);
+    expect(clash.stderr).toMatch(/already declared in .*skills\.yaml/);
     expect(globalManifest()).toContain(first);
     expect(fs.existsSync(path.join(home, "sources", "local", "mine"))).toBe(false);
   });
@@ -830,10 +834,10 @@ describe("external skills", () => {
     expect(result.stdout).toMatch(/auto-skill\s+external\s+not managed by spm/);
 
     const json = JSON.parse((await spm("list", "--json")).stdout) as {
-      external: string[];
+      external: { name: string }[];
       skills: { name: string }[];
     };
-    expect(json.external).toEqual(["auto-skill"]);
+    expect(json.external.map((entry) => entry.name)).toEqual(["auto-skill"]);
     expect(json.skills.map((s) => s.name)).toEqual(["own-skill"]);
   });
 
@@ -942,5 +946,221 @@ describe("external skills", () => {
 
     expect(result.code).toBe(0);
     expect(result.stderr).toContain("is declared external, so spm does not manage it");
+  });
+});
+
+describe("the machine-local overlay", () => {
+  function writeOverlay(dir: string, body: string): string {
+    const file = path.join(dir, "skills.local.yaml");
+    fs.writeFileSync(file, body, "utf8");
+    return file;
+  }
+
+  function readOverlay(dir: string): string {
+    return fs.readFileSync(path.join(dir, "skills.local.yaml"), "utf8");
+  }
+
+  /** A skill directory the overlay can name without any registration. */
+  function loneSkill(name = "lone"): string {
+    return writeSkill(tmpdir(`spm-cli-${name}`), "", name);
+  }
+
+  it("installs from an overlay alone, without ever creating skills.yaml", async () => {
+    const dir = loneSkill();
+    writeOverlay(project, `skills:\n  - path:${dir}\n`);
+
+    const result = await spm("i");
+
+    expect(result.code).toBe(0);
+    expect(entries(path.join(project, ".agents/skills"))).toEqual(["lone"]);
+    expect(fs.existsSync(path.join(project, "skills.yaml"))).toBe(false);
+
+    const frozen = await spm("i", "--frozen");
+    expect(frozen.code).toBe(0);
+    expect(frozen.stdout).toContain("everything is in sync");
+  });
+
+  it("doctor names the two files when they disagree about a repository", async () => {
+    const mine = tmpdir("spm-cli-overlay-disagree");
+    writeSkill(mine, "alpha", "alpha");
+    const other = tmpdir("spm-cli-overlay-disagree-other");
+    writeSkill(other, "alpha", "alpha");
+
+    fs.writeFileSync(
+      path.join(home, "skills.yaml"),
+      `repositories:\n  mine:\n    type: local\n    path: "${other}"\nskills: []\n`,
+      "utf8",
+    );
+    writeOverlay(
+      project,
+      `repositories:\n  mine:\n    type: local\n    path: "${mine}"\nskills:\n  - local:mine:*\n`,
+    );
+
+    const result = await spm("doctor");
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("is declared at two paths");
+    expect(result.stderr).toContain(path.join(project, "skills.local.yaml"));
+    expect(result.stderr).toContain("skills.yaml");
+  });
+
+  it("unions installDirs from both files", async () => {
+    const dir = loneSkill();
+    writeManifest(
+      project,
+      `installDirs:\n  - .agents/skills\nskills:\n  - path:${dir}\n`,
+    );
+    writeOverlay(project, "installDirs:\n  - .claude/skills\nskills: []\n");
+
+    const json = JSON.parse((await spm("list", "--json")).stdout) as {
+      installDirs: string[];
+    };
+
+    expect(json.installDirs.map((dirPath) => path.basename(path.dirname(dirPath)))).toEqual([
+      ".agents",
+      ".claude",
+    ]);
+  });
+
+  it("add writes skills.yaml and leaves the overlay untouched", async () => {
+    const dir = loneSkill();
+    const overlay = `skills:\n  - path:${dir}\n`;
+    writeManifest(project, "installDirs:\n  - .agents/skills\nskills: []\n");
+    writeOverlay(project, overlay);
+
+    const result = await spm("add", "path:" + loneSkill("extra"));
+
+    expect(result.code).toBe(0);
+    expect(readManifest(project)).toContain("extra");
+    expect(readOverlay(project)).toBe(overlay);
+  });
+
+  it("add creates skills.yaml from an overlay-only project", async () => {
+    const declared = loneSkill("declared");
+    const overlay = `skills:\n  - path:${declared}\n`;
+    writeOverlay(project, overlay);
+
+    const result = await spm("add", "path:" + loneSkill("extra"));
+
+    expect(result.code).toBe(0);
+    expect(readManifest(project)).toContain("extra");
+    expect(readManifest(project)).not.toContain("declared");
+    expect(readOverlay(project)).toBe(overlay);
+  });
+
+  it("add says the overlay already owns the declaration instead of duplicating it", async () => {
+    const dir = loneSkill();
+    const entry = `path:${fs.realpathSync(dir)}`;
+    writeOverlay(project, `skills:\n  - ${entry}\n`);
+
+    const result = await spm("add", entry);
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain(`is already declared in`);
+    expect(result.stdout).toContain("skills.local.yaml");
+    expect(fs.existsSync(path.join(project, "skills.yaml"))).toBe(false);
+  });
+
+  it("list names the file each declaration comes from", async () => {
+    const dir = loneSkill();
+    writeManifest(project, "installDirs:\n  - .agents/skills\nskills: []\n");
+    writeOverlay(project, `skills:\n  - path:${dir}\n`);
+    expect((await spm("i")).code).toBe(0);
+
+    const listed = await spm("list");
+    expect(listed.stdout).toMatch(/lone\s+ok\s+path:.*skills\.local\.yaml/);
+
+    const json = JSON.parse((await spm("list", "--json")).stdout) as {
+      manifests: string[];
+      skills: { name: string; declaredIn: string }[];
+    };
+    expect(json.manifests).toEqual([
+      path.join(fs.realpathSync(project), "skills.yaml"),
+      path.join(fs.realpathSync(project), "skills.local.yaml"),
+    ]);
+    expect(json.skills).toEqual([
+      {
+        name: "lone",
+        source: `path:${dir}`,
+        declaredIn: path.join(fs.realpathSync(project), "skills.local.yaml"),
+        targets: [{ dir: path.join(fs.realpathSync(project), ".agents/skills"), state: "ok" }],
+      },
+    ]);
+  });
+
+  it("remove refuses an overlay declaration and keeps the link", async () => {
+    const dir = loneSkill();
+    writeOverlay(project, `skills:\n  - path:${dir}\n`);
+    expect((await spm("i")).code).toBe(0);
+
+    const result = await spm("rm", "lone");
+
+    expect(result.code).toBe(0);
+    expect(result.stderr).toContain("is declared in");
+    expect(result.stdout).toContain("spm never edits that file");
+    expect(entries(path.join(project, ".agents/skills"))).toEqual(["lone"]);
+    expect(readOverlay(project)).toContain("lone");
+  });
+
+  it("uses a project overlay's repositories and aliases", async () => {
+    const repo = tmpdir("spm-cli-overlay-repo");
+    writeSkill(repo, "alpha", "alpha");
+    writeOverlay(
+      project,
+      `aliases:\n  mine-alpha: path:${path.join(repo, "alpha")}\nrepositories:\n  mine:\n    type: local\n    path: "${repo}"\nskills:\n  - local:mine:*\n`,
+    );
+
+    const result = await spm("i");
+
+    expect(result.code).toBe(0);
+    expect(entries(path.join(project, ".agents/skills"))).toEqual(["alpha"]);
+
+    const info = await spm("info", `alias:mine-alpha`);
+    expect(info.code).toBe(0);
+    expect(info.stdout).toContain(`path     ${path.join(repo, "alpha")}`);
+  });
+
+  it("refuses a project alias stated in the committed file", async () => {
+    writeManifest(project, `aliases:\n  mine: path:/x\nskills: []\n`);
+
+    const result = await spm("list");
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("declares aliases: mine");
+    expect(result.stderr).toContain("skills.local.yaml");
+  });
+
+  it("refuses to write a global declaration the overlay already states", async () => {
+    const repo = tmpdir("spm-cli-overlay-global");
+    writeSkill(repo, "alpha", "alpha");
+    fs.writeFileSync(
+      path.join(home, "skills.local.yaml"),
+      `repositories:\n  mine:\n    type: local\n    path: "${repo}"\nskills: []\n`,
+      "utf8",
+    );
+
+    const repository = await spm("repository", "add", repo, "--name", "mine");
+    expect(repository.code).toBe(1);
+    expect(repository.stderr).toContain("is declared in");
+    expect(repository.stderr).toContain("spm never edits skills.local.yaml");
+
+    const alias = await spm("alias", "add", "mine", `local:mine:alpha`);
+    expect(alias.code).toBe(0);
+
+    fs.writeFileSync(
+      path.join(home, "skills.local.yaml"),
+      `aliases:\n  mine: local:mine:alpha\nrepositories:\n  mine:\n    type: local\n    path: "${repo}"\nskills: []\n`,
+      "utf8",
+    );
+    const again = await spm("alias", "add", "mine", `local:mine:alpha`);
+    expect(again.code).toBe(1);
+    expect(again.stderr).toContain("spm never edits skills.local.yaml");
+  });
+
+  it("config reports where the global overlay lives", async () => {
+    const json = JSON.parse((await spm("config", "--json")).stdout) as {
+      globalOverlay: string;
+    };
+    expect(json.globalOverlay).toBe(path.join(home, "skills.local.yaml"));
   });
 });

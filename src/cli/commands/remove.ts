@@ -11,6 +11,7 @@ import {
   removeSkillEntries,
   writeManifest,
   type Manifest,
+  type ManifestView,
 } from "../../core/manifest.js";
 import { readRepoManifest } from "../../core/repo-manifest.js";
 import { repositoryLayers, type RepositoryLayers } from "../../core/registry.js";
@@ -40,76 +41,80 @@ export function registerRemoveCommand(program: Command): void {
     .action(async (specs: string[], opts: GlobalOptions, command: Command) => {
       const merged = { ...opts, ...(command.optsWithGlobals() as GlobalOptions) };
       const scope = scopeFrom(merged);
-      const { manifest } = loadManifest(scope, true);
-      await runRemove(specs, scope, manifest);
+      const { view } = loadManifest(scope, true);
+      await runRemove(specs, scope, view);
     });
 }
 
 /**
- * Removal is "edit the manifest, then reconcile": dropping the declarations
- * and re-running install means the prune step removes exactly the links that
- * are no longer accounted for, with no separate removal code path to keep in
- * sync with the install one.
+ * Removal is "edit the committed manifest, then reconcile": dropping the
+ * declarations and re-running install means the prune step removes exactly the
+ * links that are no longer accounted for, with no separate removal code path to
+ * keep in sync with the install one.
+ *
+ * Only `skills.yaml` is edited. A declaration the machine-local overlay makes
+ * survives, because spm does not write that file; the links it accounts for stay
+ * in place and the command says which file holds it.
  */
 export async function runRemove(
   specs: string[],
   scope: Scope,
-  manifest: Manifest,
+  view: ManifestView,
 ): Promise<void> {
-  const layers = repositoryLayers(manifest, scope.manifestDir, scope.kind === "global");
-  const missing: string[] = [];
+  const layers = repositoryLayers(view, scope.kind === "global");
+  const base = structuredClone(view.base);
+  const missing: { spec: string; target: SpecTarget | null }[] = [];
   let removed = 0;
 
   for (const spec of specs) {
     const target = targetFor(spec, layers);
-    if (target === null) {
-      missing.push(spec);
-      continue;
-    }
-    const count = removeSkillEntries(manifest, (entry) =>
-      coordinateMatches(entry, target, scope.manifestDir),
-    );
+    const count =
+      target === null
+        ? 0
+        : removeSkillEntries(base, (entry) => coordinateMatches(entry, target, view.dir));
     if (count === 0) {
-      missing.push(spec);
+      missing.push({ spec, target });
       continue;
     }
     removed += count;
   }
 
-  for (const spec of missing) {
-    reportMissing(manifest, spec);
+  const stagedView = view.withBase(base);
+  for (const item of missing) {
+    reportMissing(stagedView, item.spec, item.target);
   }
 
   if (removed === 0) return;
 
   // A project-level declaration nothing refers to any more is dropped, so the
-  // name is free again. The machine-level registry is never touched here:
-  // that belongs to `spm repository`.
-  const dropped = scope.kind === "project" ? pruneUnusedDeclarations(manifest) : [];
+  // name is free again. The machine-level registry is never touched here: that
+  // belongs to `spm repository`. Usage is counted over the merged manifest, so a
+  // declaration the overlay still needs survives.
+  const dropped =
+    scope.kind === "project" ? pruneUnusedDeclarations(base, stagedView.manifest.skills) : [];
 
-  writeManifest(scope.manifestDir, manifest);
-  info(dim(`updated ${scope.manifestDir}/skills.yaml`));
+  writeManifest(scope.manifestDir, base);
+  info(dim(`updated ${view.baseFile}`));
   for (const name of dropped) {
     info(dim(`dropped the unused local repository declaration "${name}"`));
   }
 
   // Re-resolve what remains, then let the install pass prune the rest.
   const { targets, skipped } = expandSelections(
-    await resolveManifestEntries(manifest, {
-      manifestDir: scope.manifestDir,
+    await resolveManifestEntries(stagedView, {
       global: scope.kind === "global",
       register: false,
     }),
-    externalSkills(manifest, scope.manifestDir),
+    externalSkills(stagedView),
   );
 
-  const result = installSkills(targets, manifest, scope, { prune: true });
+  const result = installSkills(targets, stagedView.manifest, scope, { prune: true });
 
   report(
     [],
     result.removed,
     targets.length,
-    installDirsFor(manifest, scope),
+    installDirsFor(stagedView.manifest, scope),
     scope.manifestDir,
   );
 
@@ -120,9 +125,9 @@ export async function runRemove(
  * Drops every project-level repository declaration no coordinate names any
  * more. Returns the names that went.
  */
-function pruneUnusedDeclarations(manifest: Manifest): string[] {
+function pruneUnusedDeclarations(manifest: Manifest, skills: readonly string[]): string[] {
   const used = new Set(
-    manifest.skills
+    skills
       .map((entry) => tryParseCoordinate(entry))
       .filter(
         (coordinate): coordinate is RepositoryCoordinate =>
@@ -160,23 +165,42 @@ function targetFor(spec: string, layers: RepositoryLayers): SpecTarget | null {
   }
 }
 
-function reportMissing(manifest: Manifest, spec: string): void {
+function reportMissing(view: ManifestView, spec: string, target: SpecTarget | null): void {
   const name = spec.trim().split(":").pop();
-  if (name !== undefined && manifest.external.includes(name)) {
+  if (name !== undefined && view.manifest.external.includes(name)) {
     warn(`"${spec}" is declared external, so spm does not manage it`);
     info(
-      `  ${dim(`Remove it from the external list in skills.yaml to let spm install it.`)}`,
+      `  ${dim(`Remove it from the external list in ${view.fileForExternal(name)} to let spm install it.`)}`,
     );
     return;
   }
 
-  const covering = findCoveringEntry(manifest, spec);
+  const overlayFile = target === null ? null : overlayFileFor(view, target);
+  if (overlayFile !== null) {
+    warn(`"${spec}" is declared in ${overlayFile}`);
+    info(
+      `  ${dim(`spm never edits that file — drop the declaration there, then run \`spm i\` to unlink it`)}`,
+    );
+    return;
+  }
+
+  const covering = findCoveringEntry(view, spec);
   if (covering === null) {
-    warn(`"${spec}" is not declared in skills.yaml`);
+    warn(`"${spec}" is not declared in ${view.baseFile}`);
     return;
   }
   warn(`"${spec}" comes from the whole-repository entry "${covering}" — it isn't listed separately`);
   info(`  ${dim(`Declare the individual skills instead of \`${covering}\`, or leave it as is.`)}`);
+}
+
+/** The overlay file declaring `target`, when the committed file does not. */
+function overlayFileFor(view: ManifestView, target: SpecTarget): string | null {
+  for (const entry of view.manifest.skills) {
+    if (view.base.skills.includes(entry)) continue;
+    if (!coordinateMatches(entry, target, view.dir)) continue;
+    return view.fileForSkill(entry);
+  }
+  return null;
 }
 
 /**
@@ -184,11 +208,11 @@ function reportMissing(manifest: Manifest, spec: string): void {
  * entry is nonetheless providing it — otherwise `spm rm <skill>` fails with
  * "not declared", which is technically true but reads as a bug.
  */
-function findCoveringEntry(manifest: Manifest, spec: string): string | null {
+function findCoveringEntry(view: ManifestView, spec: string): string | null {
   const name = spec.trim().split(":").pop();
   if (name === undefined || name === "" || name === "*") return null;
 
-  const wholeRepositories = manifest.skills
+  const wholeRepositories = view.manifest.skills
     .map((entry) => tryParseCoordinate(entry))
     .filter(
       (coordinate): coordinate is RepositoryCoordinate =>
@@ -204,7 +228,7 @@ function findCoveringEntry(manifest: Manifest, spec: string): string | null {
       exclude: repo.exclude,
       maxDepth: repo.maxDepth,
     });
-    if (skills.some((skill) => skill.name === name && !manifest.external.includes(name))) {
+    if (skills.some((skill) => skill.name === name && !view.manifest.external.includes(name))) {
       return `${coordinate.type}:${coordinate.repository}:*`;
     }
   }

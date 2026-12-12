@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { Command } from "commander";
 import { cleanSources, type CleanEntry, type CleanResult } from "../../core/clean.js";
 import { CliExitError } from "../../errors.js";
@@ -31,7 +32,10 @@ export function registerCleanCommand(program: Command): void {
 function reportClean(result: CleanResult): void {
   heading(`${result.roots.length} manifest root${result.roots.length === 1 ? "" : "s"}`);
   for (const root of result.roots) {
-    info(`  ${root.scope.padEnd(7)} ${displayPath(root.path)}`);
+    info(
+      `  ${root.scope.padEnd(7)} ${displayPath(root.path)}` +
+        dim(`  ${root.files.map((file) => path.basename(file)).join(", ")}`),
+    );
   }
 
   info("");
@@ -45,7 +49,7 @@ function reportClean(result: CleanResult): void {
 
   for (const root of result.danglingRoots) {
     const verb = root.action === "removed" ? "removed" : "would remove";
-    info(`  ${verb.padEnd(12)} project root ${displayPath(root.manifestPath)}`);
+    info(`  ${verb.padEnd(12)} project root ${displayPath(root.dir)}`);
   }
   for (const root of result.foreignRoots) {
     warn(`foreign entry in the project root registry: ${displayPath(root)}`);

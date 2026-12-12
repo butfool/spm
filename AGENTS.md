@@ -9,6 +9,8 @@
 
 The tool is manifest- and symlink-based: avoid introducing a database or hidden state. Changes that alter manifest output or discovery rules should update `README.md` and relevant tests.
 
+Each scope is a manifest pair: `skills.yaml` is committed and is the only file spm writes, while `skills.local.yaml` is a machine-local overlay that is read and never written. `src/core/manifest.ts` owns the merge (`mergeLayers`) and the file provenance every message about "which file to edit" goes through, so a new section or a new write path has to answer both questions there.
+
 ## Build, Test, and Development Commands
 
 Run `npm install` after cloning. Useful commands are:

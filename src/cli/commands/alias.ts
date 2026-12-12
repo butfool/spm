@@ -1,5 +1,6 @@
+import path from "node:path";
 import type { Command } from "commander";
-import { expandPath } from "../../config.js";
+import { expandPath, spmHome } from "../../config.js";
 import {
   ALIAS_TYPE,
   COORDINATE_HINT,
@@ -10,12 +11,19 @@ import {
   validAliasName,
   type Coordinate,
 } from "../../core/coordinate.js";
-import { MANIFEST_FILENAME } from "../../core/manifest.js";
 import {
+  LOCAL_MANIFEST_FILENAME,
+  MANIFEST_FILENAME,
+  emptyManifestView,
+  localManifestPath,
+  readLocalManifest,
+} from "../../core/manifest.js";
+import {
+  aliasTable,
   declareAlias,
-  globalAliases,
+  globalManifestView,
   globalRepositories,
-  readGlobalManifest,
+  readGlobalBaseManifest,
   undeclareAlias,
 } from "../../core/registry.js";
 import { resolveSpec, sourceLabel } from "../../core/resolve.js";
@@ -134,8 +142,7 @@ async function checkedTarget(
   if (target.type === PATH_TYPE) {
     const dir = expandPath(target.dir, process.cwd());
     const selection = await resolveSpec(`path:${dir}`, {
-      manifest: null,
-      manifestDir: process.cwd(),
+      view: emptyManifestView(process.cwd()),
       global: false,
       register: false,
     });
@@ -161,8 +168,16 @@ async function checkedTarget(
 }
 
 function aliasRemove(name: string): void {
-  const manifest = readGlobalManifest();
-  const target = manifest?.aliases[name];
+  const overlay = readLocalManifest(spmHome());
+  if (overlay?.aliases[name] !== undefined) {
+    throw new SpmError(
+      `alias "${name}" is defined in ${localManifestPath(spmHome())}`,
+      `spm never edits ${LOCAL_MANIFEST_FILENAME}. Remove the entry there; the overlay takes precedence over the committed manifest.`,
+    );
+  }
+
+  const base = readGlobalBaseManifest();
+  const target = base?.aliases[name];
 
   if (target === undefined) {
     warn(`no alias named "${name}"`);
@@ -171,10 +186,11 @@ function aliasRemove(name: string): void {
 
   // The global manifest can use the alias in its own install list. Removing it
   // then would leave that list unresolvable, so the entry has to go first.
+  const view = globalManifestView();
   const used = `alias:${name}`;
-  if (manifest!.skills.includes(used)) {
+  if (view.manifest.skills.includes(used)) {
     throw new SpmError(
-      `the global ${MANIFEST_FILENAME} installs ${used}`,
+      `${view.fileForSkill(used)} installs ${used}`,
       `Drop that declaration first: \`spm rm -g ${used}\`.`,
     );
   }
@@ -190,12 +206,17 @@ function aliasRemove(name: string): void {
 }
 
 function aliasList(opts: { json?: boolean }): void {
-  const aliases = globalAliases();
+  const view = globalManifestView();
+  const aliases = aliasTable(view, true);
 
   if (opts.json) {
     process.stdout.write(
       `${JSON.stringify(
-        { aliases: [...aliases.values()].map((a) => ({ name: a.name, target: a.target })) },
+        {
+          aliases: aliases
+            .values()
+            .map((a) => ({ name: a.name, target: a.target, declaredIn: a.file })),
+        },
         null,
         2,
       )}\n`,
@@ -210,9 +231,11 @@ function aliasList(opts: { json?: boolean }): void {
   }
 
   heading(`${aliases.size} aliases`);
-  const width = Math.max(...[...aliases.keys()].map((name) => name.length), 4);
+  const names = aliases.values().map((a) => a.name);
+  const width = Math.max(...names.map((name) => name.length), 4);
 
   for (const alias of aliases.values()) {
-    write(`  ${bold(alias.name.padEnd(width))}  ${alias.target}`);
+    const origin = alias.file === view.baseFile ? "" : dim(`  ${path.basename(alias.file)}`);
+    write(`  ${bold(alias.name.padEnd(width))}  ${alias.target}${origin}`);
   }
 }

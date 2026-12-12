@@ -1,6 +1,7 @@
+import path from "node:path";
 import type { Command } from "commander";
 import { externalLinks, installDirsFor, inspectTargets } from "../../core/install.js";
-import { externalSkills, manifestPath } from "../../core/manifest.js";
+import { externalSkills } from "../../core/manifest.js";
 import { dim, heading, info, warn, write } from "../../log.js";
 import { displayPath, loadManifest, scopeFrom, type GlobalOptions } from "../context.js";
 import { failOnSkippedSkills } from "../report.js";
@@ -14,39 +15,41 @@ export function registerListCommand(program: Command): void {
     .action(async (opts: { json?: boolean }, command: Command) => {
       const merged = { ...opts, ...(command.optsWithGlobals() as GlobalOptions) };
       const scope = scopeFrom(merged);
-      const { manifest, existed } = loadManifest(scope, false);
+      const { view, existed } = loadManifest(scope, false);
 
       if (!existed) {
         info(dim(`no skills.yaml in ${scope.manifestDir}`));
         return;
       }
 
-      const external = [...new Set(manifest.external)].sort((a, b) => a.localeCompare(b));
-      if (manifest.skills.length === 0 && external.length === 0) {
+      const external = [...new Set(view.manifest.external)].sort((a, b) => a.localeCompare(b));
+      if (view.manifest.skills.length === 0 && external.length === 0) {
         info(dim("no skills declared"));
         return;
       }
 
       const { expandSelections, resolveManifestEntries } = await import("../../core/resolve.js");
       const { targets, skipped } = expandSelections(
-        await resolveManifestEntries(manifest, {
-          manifestDir: scope.manifestDir,
+        await resolveManifestEntries(view, {
           global: scope.kind === "global",
           register: false,
         }),
-        externalSkills(manifest, scope.manifestDir),
+        externalSkills(view),
       );
-      const states = inspectTargets(targets, manifest, scope);
-      const installDirs = installDirsFor(manifest, scope);
-      const stranded = externalLinks(manifest, installDirs);
+      const states = inspectTargets(targets, view.manifest, scope);
+      const installDirs = installDirsFor(view.manifest, scope);
+      const stranded = externalLinks(view.manifest, installDirs);
 
       if (opts.json) {
         process.stdout.write(
           `${JSON.stringify(
             {
-              manifest: manifestPath(scope.manifestDir),
+              manifests: view.files,
               installDirs,
-              external,
+              external: external.map((name) => ({
+                name,
+                declaredIn: view.fileForExternal(name),
+              })),
               externalLinks: stranded.map((link) => ({
                 name: link.skillName,
                 dir: link.installDir,
@@ -55,6 +58,7 @@ export function registerListCommand(program: Command): void {
               skills: states.map((s) => ({
                 name: s.name,
                 source: s.source,
+                declaredIn: view.fileForSkill(s.entry),
                 targets: s.dirs.map((d) => ({ dir: d.dir, state: d.state })),
               })),
             },
@@ -85,14 +89,16 @@ export function registerListCommand(program: Command): void {
         const bad = state.dirs.filter((d) => d.state !== "ok");
         const marker = bad.length === 0 ? dim("ok") : warnMarker(bad.length, state.dirs.length);
         const source = dim(state.source);
-        write(`  ${state.name.padEnd(width)}  ${padMarker(marker, markerWidth)}  ${source}`);
+        const origin = originSuffix(view, view.fileForSkill(state.entry));
+        write(`  ${state.name.padEnd(width)}  ${padMarker(marker, markerWidth)}  ${source}${origin}`);
       }
 
       for (const name of external) {
+        const origin = originSuffix(view, view.fileForExternal(name));
         write(
           `  ${name.padEnd(width)}  ${dim("external".padEnd(markerWidth))}  ${dim(
             "not managed by spm",
-          )}`,
+          )}${origin}`,
         );
       }
 
@@ -111,6 +117,18 @@ export function registerListCommand(program: Command): void {
 
       failOnSkippedSkills(skipped);
     });
+}
+
+/**
+ * Marks a declaration the machine-local overlay makes.
+ *
+ * The committed manifest is the default and stays unmarked, so the suffix only
+ * appears on the entries a reader would otherwise look for in `skills.yaml` and
+ * fail to find.
+ */
+function originSuffix(view: { baseFile: string }, file: string): string {
+  if (file === view.baseFile) return "";
+  return dim(`  ${path.basename(file)}`);
 }
 
 function warnMarker(bad: number, total: number): string {

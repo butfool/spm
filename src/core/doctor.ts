@@ -4,7 +4,7 @@ import { exists, isDirectory, isSymlink, linkPointsTo, readLink } from "../fsuti
 import { SpmError } from "../errors.js";
 import { skippedLine, type SkippedSkill } from "./discover.js";
 import { externalLinks, installDirsFor, ownedLinkTarget } from "./install.js";
-import { externalSkills, type Manifest } from "./manifest.js";
+import { externalSkills, type ManifestView } from "./manifest.js";
 import { declarationConflict, repositoryLayers } from "./registry.js";
 import { describeLocal } from "./source.js";
 import {
@@ -43,15 +43,15 @@ export interface DoctorReport {
  * own (a hand-made directory squatting on a skill name, for instance).
  */
 export async function diagnose(
-  manifest: Manifest,
+  view: ManifestView,
   scope: Scope,
   opts: { checkRemote?: boolean } = {},
 ): Promise<DoctorReport> {
   const issues: Issue[] = [];
   void opts;
 
-  const external = externalSkills(manifest, scope.manifestDir);
-  const layers = repositoryLayers(manifest, scope.manifestDir, scope.kind === "global");
+  const external = externalSkills(view);
+  const layers = repositoryLayers(view, scope.kind === "global");
 
   // 0. A local repository must be a directory of skills. A directory holding
   // SKILL.md is one skill, and `path:` coordinates exist so that such a
@@ -84,7 +84,9 @@ export async function diagnose(
     issues.push({
       level: "error",
       kind: "repository_declared_twice",
-      message: `local repository "${name}" is declared at two paths: ${conflict.local.path} (this manifest) and ${conflict.global.path} (global)`,
+      message:
+        `local repository "${name}" is declared at two paths: ` +
+        `${conflict.local.path} (${conflict.local.file}) and ${conflict.global.path} (${conflict.global.file})`,
       fix: "Keep one declaration, or rename one of them.",
     });
   }
@@ -94,8 +96,7 @@ export async function diagnose(
   let targets: SkillTarget[] = [];
   let resolved = true;
   try {
-    const selections = await resolveManifestEntries(manifest, {
-      manifestDir: scope.manifestDir,
+    const selections = await resolveManifestEntries(view, {
       global: scope.kind === "global",
       register: false,
     });
@@ -129,7 +130,7 @@ export async function diagnose(
   // 3. Install directories must exist or be creatable, and hold correct links.
   // A directory that overlaps the source cache is refused earlier, by
   // `installDirsFor`, because no command can operate on it.
-  const installDirs = installDirsFor(manifest, scope);
+  const installDirs = installDirsFor(view.manifest, scope);
 
   for (const dir of installDirs) {
     if (isDirectory(dir) && !isWritable(dir)) {
@@ -220,7 +221,7 @@ export async function diagnose(
   // 4. A name the manifest declares external must not carry a link spm made.
   // The manifest says another tool owns the name, so spm's own link there is a
   // contradiction, and the next install pass deletes it.
-  for (const link of externalLinks(manifest, installDirs)) {
+  for (const link of externalLinks(view.manifest, installDirs)) {
     issues.push({
       level: "error",
       kind: "external_link_present",
@@ -240,7 +241,7 @@ export async function diagnose(
         level: "warning",
         kind: "stale_external",
         message: `external skill "${name}" is missing from every install directory`,
-        fix: `Remove it from external: in ${external.manifestFile} if nothing installs it any more.`,
+        fix: `Remove it from external: in ${external.fileFor(name)} if nothing installs it any more.`,
       });
     }
   }

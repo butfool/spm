@@ -17,6 +17,7 @@ $ spm install
 ```
 
 - **Declarative** — `skills.yaml` is the source of truth.
+- **Machine-local overrides** — `skills.local.yaml` adds what only this machine needs, and spm never edits it.
 - **Agent-friendly** — install the same skills into one or several agent directories.
 - **Local and remote** — use local folders, registered collections, or GitHub repositories.
 - **Safe to repeat** — installation is idempotent and preserves unrelated files and links.
@@ -100,6 +101,37 @@ spm install
 > declared skill is available and correctly linked without fetching or writing
 > anything.
 
+### Machine-local overrides
+
+`skills.local.yaml` sits next to the manifest and states what only this machine
+needs: an absolute path into a checkout, a skill kept out of the committed list,
+an install directory added here and nowhere else. Both files are read the same
+way, and every command accepts either of them as the scope's manifest:
+
+```yaml
+# skills.local.yaml
+repositories:
+  uos:
+    type: local
+    path: ~/Code/Work/Tools/uos-cli
+
+aliases:
+  uos-skills: local:uos:*
+
+skills:
+  - path:~/Code/Work/Tools/uos-cli/skills/uos-usage
+```
+
+spm reads this file and never writes it. `spm add`, `spm remove`, `spm
+repository` and `spm alias` all edit `skills.yaml`; a name the overlay states is
+reported as such instead of being rewritten. That split is what makes the pair
+safe to sync: `skills.yaml` goes into git or a dotfile manager, and
+`skills.local.yaml` stays out of both.
+
+The overlay is available in both scopes: `<project>/skills.local.yaml` for a
+project, and `~/.config/spm/skills.local.yaml` for the global scope. Every
+section of the manifest format can appear in it.
+
 ## Using local skill repositories
 
 A local repository is a directory containing one or more skill directories.
@@ -124,6 +156,9 @@ spm add local:Obsidian:*
 
 The project manifest stores the repository name. Its filesystem path stays in
 the machine-level manifest at `~/.config/spm/skills.yaml`.
+
+The same holds for a path only this machine has: state the declaration in
+`skills.local.yaml` and leave the committed manifest portable.
 
 > [!NOTE]
 > A directory containing `SKILL.md` at its root is a standalone skill. Add it
@@ -187,6 +222,26 @@ skills:
 Running `spm install` creates the repository registration and installs its
 skills from this manifest.
 
+## Overlay merge rules
+
+A scope's effective manifest is `skills.yaml` with `skills.local.yaml` merged
+on top, and the file that states each declaration is what messages and
+`spm list` report. Sections that hold a list grow; sections keyed by name are
+overridden entry by entry:
+
+- `installDirs:` — the union of both files, committed entries first, duplicates
+  dropped. An overlay can add an install directory without restating the rest.
+- `repositories:` and `aliases:` — a name stated in both files takes the
+  overlay's value; names stated in one file are unaffected.
+- `external:` — the union, sorted. A name either file hands to another tool is
+  another tool's.
+- `skills:` — the union. An overlay naming a whole repository does not erase the
+  committed file's individual declarations, because the view has to say which
+  file states what; a skill reached twice from the same directory installs once.
+
+When neither file exists, the scope declares nothing. `skills.yaml` is still the
+file spm writes, which is why `spm init` creates it and nothing else.
+
 ## Skill specifiers
 
 | Specifier | Selects |
@@ -231,8 +286,8 @@ manifest explicit and predictable.
 
 Useful options:
 
-- `-g, --global` operates on `~/.config/spm/skills.yaml` and installs relative
-  to your home directory.
+- `-g, --global` operates on `~/.config/spm/skills.yaml` and its overlay, and
+  installs relative to your home directory.
 - `-f, --force` replaces a real file or directory that blocks an installation.
 - `--no-prune` keeps managed links that the manifest no longer declares.
 - `--json` provides machine-readable output on reporting commands.
@@ -265,6 +320,11 @@ spm add alias:md-lint
 
 Aliases define names only. Each project still decides whether to install them
 through its own `skills.yaml`.
+
+An alias, a repository path or a whole skill can also be stated in
+`~/.config/spm/skills.local.yaml`, which is the machine-level file spm never
+edits. That is where an absolute path belongs when the committed manifest is
+shared with other machines.
 
 ## Configuration
 
@@ -352,6 +412,9 @@ spm clean
 
 Cleanup removes cache entries that no live global or project manifest uses. It
 never deletes the local directories targeted by `local:` or `path:` sources.
+Both files of a scope count as a manifest here: a declaration made in
+`skills.local.yaml` keeps its source in the cache, and a project that keeps its
+whole manifest in the overlay is a clean root like any other.
 
 ## Valid skills
 

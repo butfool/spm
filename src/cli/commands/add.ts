@@ -7,6 +7,7 @@ import {
   upsertRepository,
   writeManifest,
   type Manifest,
+  type ManifestView,
 } from "../../core/manifest.js";
 import {
   expandSelections,
@@ -36,23 +37,24 @@ export function registerAddCommand(program: Command): void {
     .action(async (specs: string[], opts: AddOptions, command: Command) => {
       const merged = { ...opts, ...(command.optsWithGlobals() as GlobalOptions) };
       const scope = scopeFrom(merged);
-      const { manifest } = loadManifest(scope, false);
-      await runAdd(specs, scope, manifest, merged);
+      const { view } = loadManifest(scope, false);
+      await runAdd(specs, scope, view, merged);
     });
 }
 
 /**
  * The shared body of `spm add` and `spm i <spec>`: resolve each specifier,
- * record it in the manifest, then reconcile the filesystem.
+ * record it in the committed manifest, then reconcile the filesystem.
  *
  * The new declarations are staged on a copy and validated there, so a
  * specifier that conflicts with what's already declared aborts the command
- * without leaving a half-written manifest behind.
+ * without leaving a half-written manifest behind. The machine-local overlay is
+ * never written; a specifier it already declares is left alone and reported.
  */
 export async function runAdd(
   specs: string[],
   scope: Scope,
-  manifest: Manifest,
+  view: ManifestView,
   opts: AddOptions,
 ): Promise<void> {
   const selections: SourceSelection[] = [];
@@ -60,7 +62,7 @@ export async function runAdd(
     selections.push(
       await resolveSpec(
         spec,
-        resolveContext(manifest, scope, {
+        resolveContext(view, scope, {
           register: true,
           force: opts.force ?? false,
           name: opts.name,
@@ -69,31 +71,35 @@ export async function runAdd(
     );
   }
 
-  const staged = structuredClone(manifest);
+  const staged = structuredClone(view.base);
   let changed = false;
   for (const selection of selections) {
+    const declaredIn = view.fileForSkill(selection.entry);
+    if (!view.base.skills.includes(selection.entry) && view.manifest.skills.includes(selection.entry)) {
+      info(dim(`${selection.entry} is already declared in ${declaredIn}`));
+      continue;
+    }
     changed = persistSelection(staged, selection) || changed;
   }
 
+  const stagedView = view.withBase(staged);
   const { targets, skipped } = expandSelections(
-    await resolveManifestEntries(staged, {
-      manifestDir: scope.manifestDir,
+    await resolveManifestEntries(stagedView, {
       global: scope.kind === "global",
       register: true,
       force: opts.force ?? false,
     }),
-    externalSkills(staged, scope.manifestDir),
+    externalSkills(stagedView),
   );
 
   // Past this point nothing can fail on the manifest's own account, so it is
   // safe to commit the new declarations.
   if (changed) {
     writeManifest(scope.manifestDir, staged);
-    Object.assign(manifest, staged);
-    info(dim(`updated ${scope.manifestDir}/skills.yaml`));
+    info(dim(`updated ${view.baseFile}`));
   }
 
-  const result = installSkills(targets, staged, scope, {
+  const result = installSkills(targets, stagedView.manifest, scope, {
     force: opts.force ?? false,
     prune: opts.prune ?? true,
   });
@@ -102,7 +108,7 @@ export async function runAdd(
     result.links,
     result.removed,
     targets.length,
-    installDirsFor(staged, scope),
+    installDirsFor(stagedView.manifest, scope),
     scope.manifestDir,
   );
 

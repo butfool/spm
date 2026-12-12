@@ -9,6 +9,7 @@ import {
   sourcesDir,
   spmHome,
 } from "../../config.js";
+import { localManifestPath } from "../../core/manifest.js";
 import { dim, heading, info } from "../../log.js";
 import { displayPath, type GlobalOptions } from "../context.js";
 
@@ -26,6 +27,7 @@ export function registerConfigCommand(program: Command): void {
         spmHome: spmHome(),
         settingsFile: settingsPath(),
         globalManifest: globalManifestPath(),
+        globalOverlay: localManifestPath(spmHome()),
         projectsDir: projectsDir(),
         sourcesDir: sourcesDir(settings),
         installDirs: settings.installDirs,
@@ -41,6 +43,7 @@ export function registerConfigCommand(program: Command): void {
       info(`  ${dim("home".padEnd(width))} ${displayPath(resolved.spmHome)}`);
       info(`  ${dim("settings".padEnd(width))} ${displayPath(resolved.settingsFile)}`);
       info(`  ${dim("manifest".padEnd(width))} ${displayPath(resolved.globalManifest)}`);
+      info(`  ${dim("overlay".padEnd(width))} ${displayPath(resolved.globalOverlay)}`);
       info(`  ${dim("projects".padEnd(width))} ${displayPath(resolved.projectsDir)}`);
       info(`  ${dim("sources".padEnd(width))} ${displayPath(resolved.sourcesDir)}`);
       info(`  ${dim("installDirs".padEnd(width))} ${resolved.installDirs.join(", ")}`);

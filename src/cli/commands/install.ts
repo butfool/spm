@@ -28,7 +28,7 @@ export function registerInstallCommand(program: Command): void {
 
 async function installCommand(specs: string[], opts: InstallOptions): Promise<void> {
   const scope = scopeFrom(opts);
-  const { manifest, existed } = loadManifest(scope, false);
+  const { view, existed } = loadManifest(scope, false);
 
   if (specs.length > 0) {
     if (opts.frozen) {
@@ -39,7 +39,7 @@ async function installCommand(specs: string[], opts: InstallOptions): Promise<vo
     }
     // `spm i <spec>` is `spm add <spec>` — declare, then reconcile.
     const { runAdd } = await import("./add.js");
-    await runAdd(specs, scope, manifest, opts);
+    await runAdd(specs, scope, view, opts);
     return;
   }
 
@@ -52,22 +52,22 @@ async function installCommand(specs: string[], opts: InstallOptions): Promise<vo
     return;
   }
 
-  const { targets, skipped } = await reconcile(manifest, scope, {
+  const { targets, skipped } = await reconcile(view, scope, {
     register: !opts.frozen,
     force: opts.force ?? false,
   });
 
-  const installDirs = installDirsFor(manifest, scope);
+  const installDirs = installDirsFor(view.manifest, scope);
 
   if (opts.frozen) {
-    await reportFrozen(targets, manifest, scope);
+    await reportFrozen(targets, view.manifest, scope);
     failOnSkippedSkills(skipped);
     return;
   }
 
   // Deliberately runs even when nothing is declared: that's how removing an
   // entry from skills.yaml and re-running `spm i` cleans up the old links.
-  const result = installSkills(targets, manifest, scope, {
+  const result = installSkills(targets, view.manifest, scope, {
     force: opts.force ?? false,
     prune: opts.prune ?? true,
   });

@@ -75,10 +75,31 @@ sourcesDir: sources      # 相对 SPM_HOME
 
 `SPM_HOME` 环境变量可整体改道（测试要用），默认 `$XDG_CONFIG_HOME/spm` 或 `~/.config/spm`。
 
-### 2.2 `skills.yaml`（清单，项目级与全局级同一套 schema）
+### 2.2 `skills.yaml` 与 `skills.local.yaml`（清单，项目级与全局级同一套 schema）
 
-- 项目级：`<项目根>/skills.yaml`
-- 全局级：`~/.config/spm/skills.yaml`
+- 项目级：`<项目根>/skills.yaml`（committed）、`<项目根>/skills.local.yaml`（本机）
+- 全局级：`~/.config/spm/skills.yaml`（committed）、`~/.config/spm/skills.local.yaml`（本机）
+
+**每个 scope 是一对文件。** `skills.local.yaml` 是同一套 schema 的机器本地覆盖层，两处
+scope 都支持：它解决"这条声明只在这台机器上成立"的问题——一条指向本机 checkout 的绝对
+路径、一个不进公共清单的 skill、一个只在本机存在的安装目录。
+
+**spm 只读覆盖层，永远不写它。** 所有写命令（`add`、`remove`、`repository`、`alias`、
+`doctor --fix`）只改 `skills.yaml`；某个名字由覆盖层声明时，命令报出文件名并拒绝改写，
+而不是静默地写了一行读回来不生效的声明。这样 pair 才可同步：committed 文件进 git 或
+chezmoi，覆盖层两边都不进。
+
+合并规则（后一层是更具体的陈述）：
+
+- `installDirs:` 取并集，committed 在前、覆盖层在后，按解析后的绝对路径去重。
+- `repositories:`、`aliases:` 按名字逐项覆盖：两层都写的名字取覆盖层的值，只写在一层的
+  不受影响。
+- `external:` 取并集并排序。
+- `skills:` 取并集并去重。覆盖层写整个仓库**不会**抹掉 committed 文件里的单条声明：
+  视图必须如实回答"哪个文件写了什么"。同一目录被两条声明命中时只安装一次。
+
+两个文件都不存在时，该 scope 什么也没声明。写路径始终是 `skills.yaml`，所以 `spm init`
+只创建它。
 
 **全局清单兼作机器级注册表**：`repositories:` 段落记录本机注册的本地仓库，`aliases:`
 段落记录本机给单个 skill 起的名字，`skills:` 段落记录全局安装的 skill。注册一个本地仓库
@@ -126,8 +147,10 @@ skills:                 # 依赖，写成带类型的坐标
 - `aliases:` 的键按仓库名同一套字符集校验；值**必须**是只指一个 skill 的坐标
   （`path:`、`local:<名字>:<skill>`、`github:<owner>/<repo>:<skill>`）。指整个仓库的
   `*`、或者指向另一个别名的写法，都在读取清单时拒绝。
-- **`aliases:` 是机器级的，只允许出现在全局清单里。** 项目清单里写了要在读取时报错，
-  否则表格根本不会被读，用户看到的会是「名字明明写对了却不生效」。
+- **`aliases:` 是机器级的，只允许出现在全局清单与任一 `skills.local.yaml` 里。** 项目
+  committed 清单里写了要在读取时报错，否则表格根本不会被读，用户看到的会是「名字明明
+  写对了却不生效」。项目覆盖层里的别名以项目根为相对路径基准，只在那台机器的那个项目里
+  有效。
 - 仓库名与 skill 名会成为路径段，**必须在读取清单时就校验**（见 §5.2）。名字里带 `/`
   或 `..` 能让清单把软链接写到缓存目录之外，这是实打实的安全问题。
 - `skills:` 每一项**必须**是合法坐标，读取清单时就校验，报错要说清错在第几段。
@@ -136,8 +159,8 @@ skills:                 # 依赖，写成带类型的坐标
   其余一律不是。名字变成 external 之后，spm 自己以前建的那条链接就与清单矛盾，
   安装时按孤儿链接清掉，`doctor` 报 error，`i --frozen` 记为过期。声明整个仓库时，
   列表里的名字从成员里剔除；同一个名字既由 `skills:` 声明、又出现在 `external:` 里，
-  是清单自相矛盾，报错。这个段落可以写在项目清单和全局清单里，各自只作用于自己那份
-  清单的安装目录。只允许手写，不提供命令。
+  是清单自相矛盾，报错。这个段落可以写在项目清单、全局清单与任一 `skills.local.yaml`
+  里，各自只作用于自己那份清单的安装目录。只允许手写，不提供命令。
 - **不含任何版本字段。** 不要设计 version / range / semver / ref。
 - 项目清单只写自己需要的仓库。全局清单里已经登记的要复用它，不要重复写一遍路径。
 
@@ -217,14 +240,15 @@ YAML frontmatter（`---` 分隔，容忍 CRLF 和开头空行）：
 | `spm alias list` | `ls` | 列出本机定义的名字 |
 | `spm config` | | 打印解析后的路径与配置 |
 
-**全局选项**：`-g/--global`（作用于 `~/.config/spm/skills.yaml`）、`-q/--quiet`。
+**全局选项**：`-g/--global`（作用于 `~/.config/spm/skills.yaml` 及其覆盖层）、
+`-q/--quiet`。
 
 **常用子选项**：`-f/--force`（覆盖非软链接条目）、`-n/--name`
 （本地目录登记时使用的名字）、`--no-prune`、`--frozen`（只校验不写）、`--json`
 （只读与报告命令）。`spm clean` 另有 `--dry-run`（只预览）与 `--dry-run-code`
 （只预览，并在存在待清理项时返回非零退出码）。
 
-**写入位置由命令决定**：
+**写入位置由命令决定**（写入对象永远是 `skills.yaml`，覆盖层只读）：
 
 - `spm repository add` 只写全局清单的 `repositories:` 段落，文件不存在时创建；登记的
   名字由用户确认（见 §7.1）。
@@ -467,7 +491,9 @@ spm alias add md-lint path:~/Code/ButCool/md-lint/skills/md-lint
 
 规则：
 
-- 只写全局清单。项目清单里出现 `aliases:` 要在读取时就报错，并指出去全局清单里写。
+- 只写全局清单，且**永远不写 `skills.local.yaml`**。项目 committed 清单里出现 `aliases:`
+  要在读取时就报错并指出去全局清单或该项目覆盖层里写；全局覆盖层已经声明了某个名字时，
+  `spm alias add/remove` 报出文件名并拒绝改写，因为写了也读不回来。
 - `spm alias add` 先校验名字与目标形状，再写盘；`path:` 目标会展开成绝对路径后再存，
   因为表格是机器级的，相对值会相对 `$HOME` 解析，而那几乎肯定不是用户打 `./skills/x`
   时想要的。`path:` 目标还会先检查目录里有 `SKILL.md`。
@@ -483,34 +509,38 @@ spm alias add md-lint path:~/Code/ButCool/md-lint/skills/md-lint
 
 ### 7.5 项目清单根登记
 
-项目级安装写操作成功完成后，把该项目的 `skills.yaml` 登记为机器级清理根：
+项目级安装写操作成功完成后，把该项目登记为机器级清理根：
 
 ```
-<SPM_HOME>/projects/<清单规范路径的哈希>  →  <项目>/skills.yaml
+<SPM_HOME>/projects/<清单规范路径的哈希>  →  <项目>/skills.yaml（无 committed 文件时为 skills.local.yaml）
 ```
 
-登记项是软链接，不使用数据库或引用计数。同一份清单重复安装时复用同一条链接。项目或清单
-删除后链接自然悬挂，不再构成清理根，并由下一次 `spm clean` 删除。`spm list`、普通
-`spm doctor` 等只读命令不登记；`spm install --frozen` 只校验，也不登记。项目级
-`install`、`add`、`remove`、`update` 与 `doctor --fix` 的共享安装写路径负责登记，全局
-scope 不登记。
+登记项是软链接，不使用数据库或引用计数。登记的对象是**目录**：读登记表的地方都按目录
+取整对清单来读，所以只有 `skills.local.yaml` 的项目同样是清理根。同一份清单重复安装时
+复用同一条链接。项目或清单对全部删除后链接自然悬挂，不再构成清理根，并由下一次
+`spm clean` 删除。`spm list`、普通 `spm doctor` 等只读命令不登记；`spm install --frozen`
+只校验，也不登记。项目级 `install`、`add`、`remove`、`update` 与 `doctor --fix` 的共享
+安装写路径负责登记，全局 scope 不登记。
 
 ### 7.6 source 缓存清理
 
-`spm clean` 的根集合是全局清单加上 §7.5 中目标仍存在的全部项目清单。命令先读取并校验
-全部根，再进行任何删除；任一根无效时立即失败并保持缓存原样。它只从清单坐标计算可达性，
-不扫描安装结果反推清单：
+`spm clean` 的根集合是全局清单对加上 §7.5 中目标仍存在的全部项目清单对。命令先读取并
+校验全部根，再进行任何删除；任一根无效时立即失败并保持缓存原样。一对文件里任一份的
+声明都算引用，声明本身也带上是哪个文件写的。它只从清单坐标计算可达性，不扫描安装结果
+反推清单：
 
 - `local:<名字>:<skill>` 标记 `sources/local/<名字>`；`repositories:` 声明本身也保留对应
   local 缓存，避免自动破坏用户登记。
 - `github:<owner>/<repo>:<skill>` 标记对应 clone。
 - `path:<目录>` 按所属清单的路径基准计算哈希，标记对应 path 缓存。
-- `alias:<名字>` 标记该全局 alias 已使用，并展开其目标坐标继续标记。
+- `alias:<名字>` 标记该 alias 已使用（全局两份文件与项目覆盖层里的都算），并展开其目标
+  坐标继续标记。
 
 无人引用且没有声明保护的三类缓存都可删除。`local` 与 `path` 只删除缓存软链接，绝不删除
 链接目标的本地目录；缓存位置出现真实文件或目录时报告为 foreign 并保留。仍有引用或声明的
 失效软链接、无效 git checkout 报告为 broken 并保留。无人引用的全局 `repositories:` 和
-`aliases:` 只报告，给出 `spm repository remove` 或 `spm alias remove`，不自动改写清单。
+`aliases:` 只报告，但**只针对 committed 全局文件里的条目**——建议的命令（`spm repository
+remove` / `spm alias remove`）改不了覆盖层，报了也是误导。
 
 `spm clean --dry-run` 只预览；`--json` 输出根集合、每个缓存项的状态和动作；
 `--dry-run-code` 隐含预览，并在存在待清理缓存或悬挂根时返回非零退出码。默认清理模式即使
@@ -698,8 +728,9 @@ spm doctor                                # → healthy，退出码 0
 13. `path:` 坐标不登记任何东西，`spm find` 与裸 skill 名查找看不到它；删掉声明后
     `spm i` 与 `spm doctor --fix` 都能清掉它的链接
 14. **别名**：`alias:<名字>` 解析到表格里的目标、写回清单时仍是 `alias:<名字>`、
-    同一个别名跑两次结果一致；未知别名报错并给出 `spm alias add`；项目清单里出现
-    `aliases:` 被拒；别名不进裸名字查找也不进 `find`；别名与仓库名可以同名而不互相遮蔽
+    同一个别名跑两次结果一致；未知别名报错并给出 `spm alias add`；项目 committed 清单里
+    出现 `aliases:` 被拒；别名不进裸名字查找也不进 `find`；别名与仓库名可以同名而不
+    互相遮蔽
 15. **项目根登记**：项目级安装写操作幂等登记；全局、只读与 `--frozen` 不登记；项目删除后
     悬挂根不参与标记并由 clean 清理；登记目录里的真实文件保持原样
 16. **source clean**：多项目共享缓存只要仍有一个根引用就保留；local、github、path 三类
@@ -710,6 +741,11 @@ spm doctor                                # → healthy，退出码 0
     显式声明与外部名字冲突时报错且不写清单；外部名字上的真实目录与他人链接保持原样；
     外部名字上 spm 自建链接在 `spm i` 与 `doctor --fix` 下被清理；`doctor` 的过时排除
     warning；`list` 的 external 标记与 JSON 字段；`i --frozen` 把残留链接计为过期
+18. **机器本地覆盖层**：项目与全局两处都能只用 `skills.local.yaml` 安装；两层的
+    `installDirs` 取并集、同名 `repositories`/`aliases` 取覆盖层、`external` 与 `skills`
+    取并集；写命令只改 `skills.yaml` 且覆盖层字节不变；`rm` 拒绝删除只由覆盖层声明的条目；
+    `list` 标出声明来自哪个文件；`doctor` 报冲突时两个文件名都给出；`clean` 把覆盖层当
+    根并保留其引用
 
 ---
 

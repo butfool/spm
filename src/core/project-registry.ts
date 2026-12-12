@@ -3,11 +3,18 @@ import fs from "node:fs";
 import path from "node:path";
 import { projectsDir } from "../config.js";
 import { canonical, ensureSymlink, isSymlink, readLink } from "../fsutil.js";
-import { MANIFEST_FILENAME, manifestPath } from "./manifest.js";
+import {
+  LOCAL_MANIFEST_FILENAME,
+  MANIFEST_FILENAME,
+  anyManifestExists,
+  manifestExists,
+} from "./manifest.js";
 
 export interface ProjectRoot {
+  /** The registry symlink recording this root. */
   entryPath: string;
-  manifestPath: string;
+  /** The directory holding the manifest pair. */
+  dir: string;
   state: "live" | "dangling";
 }
 
@@ -20,12 +27,18 @@ export interface ProjectRoots {
   foreign: ForeignProjectRoot[];
 }
 
-/** Records one project manifest as a machine-level clean root. */
+/**
+ * Records one project as a machine-level clean root.
+ *
+ * The registry records directories: the symlink points at whichever file of the
+ * pair exists, and everything that reads the registry works from the directory,
+ * because a project can keep its whole manifest in the machine-local overlay.
+ */
 export function registerProjectManifest(manifestDir: string): void {
-  const file = manifestPath(manifestDir);
-  if (!fs.existsSync(file)) return;
+  if (!anyManifestExists(manifestDir)) return;
 
-  const target = path.join(canonical(manifestDir), MANIFEST_FILENAME);
+  const file = manifestExists(manifestDir) ? MANIFEST_FILENAME : LOCAL_MANIFEST_FILENAME;
+  const target = path.join(canonical(manifestDir), file);
   const key = createHash("sha256").update(target).digest("hex").slice(0, 16);
   fs.mkdirSync(projectsDir(), { recursive: true });
   ensureSymlink(target, path.join(projectsDir(), key));
@@ -44,14 +57,17 @@ export function listProjectRoots(): ProjectRoots {
     }
 
     const target = readLink(entryPath)!;
-    if (path.basename(target) !== MANIFEST_FILENAME) {
+    const file = path.basename(target);
+    if (file !== MANIFEST_FILENAME && file !== LOCAL_MANIFEST_FILENAME) {
       foreign.push({ entryPath });
       continue;
     }
+
+    const dir = path.dirname(target);
     roots.push({
       entryPath,
-      manifestPath: target,
-      state: fs.existsSync(target) ? "live" : "dangling",
+      dir,
+      state: anyManifestExists(dir) ? "live" : "dangling",
     });
   }
 
@@ -69,7 +85,7 @@ export function removeDanglingProjectRoot(root: ProjectRoot): void {
   if (!isSymlink(root.entryPath)) {
     throw new Error(`project root is no longer a symlink: ${root.entryPath}`);
   }
-  if (fs.existsSync(root.manifestPath)) {
+  if (anyManifestExists(root.dir)) {
     throw new Error(`project root is no longer dangling: ${root.entryPath}`);
   }
   fs.unlinkSync(root.entryPath);
